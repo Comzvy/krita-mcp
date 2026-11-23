@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.util.Log;
 
 public class McpForegroundService extends Service {
@@ -20,6 +21,43 @@ public class McpForegroundService extends Service {
     public static final String ACTION_START = "org.krita.android.action.START_MCP_FGS";
     public static final String ACTION_STOP = "org.krita.android.action.STOP_MCP_FGS";
     public static final String EXTRA_PORT = "port";
+
+    private static volatile boolean sRunning = false;
+    private static PowerManager.WakeLock sWakeLock = null;
+
+    public static boolean isRunning() {
+        return sRunning;
+    }
+
+    public static synchronized void touchWakeLock(Context ctx, long durationMs) {
+        if (ctx == null || durationMs <= 0) return;
+        try {
+            if (sWakeLock == null) {
+                Context appCtx = ctx.getApplicationContext();
+                if (appCtx == null) appCtx = ctx;
+                PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    sWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "org.krita:KritaMcpBridge");
+                    sWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (sWakeLock != null) {
+                sWakeLock.acquire(durationMs);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "touchWakeLock failed: " + t.getMessage());
+        }
+    }
+
+    public static synchronized void releaseWakeLock() {
+        try {
+            if (sWakeLock != null && sWakeLock.isHeld()) {
+                sWakeLock.release();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "releaseWakeLock failed: " + t.getMessage());
+        }
+    }
 
     public static void ensureStarted(Context ctx, int port) {
         if (ctx == null) return;
@@ -55,6 +93,8 @@ public class McpForegroundService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            sRunning = false;
+            releaseWakeLock();
             if (Build.VERSION.SDK_INT >= 24) {
                 stopForeground(STOP_FOREGROUND_REMOVE);
             } else {
@@ -114,12 +154,16 @@ public class McpForegroundService extends Service {
             startForeground(NOTIF_ID, notif);
         }
 
+        sRunning = true;
+        touchWakeLock(this, 600000L);
         Log.i(TAG, "McpForegroundService started in foreground (specialUse, port=" + port + ")");
         return START_NOT_STICKY;
     }
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
+        sRunning = false;
+        releaseWakeLock();
         if (Build.VERSION.SDK_INT >= 24) {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } else {
@@ -127,6 +171,13 @@ public class McpForegroundService extends Service {
         }
         stopSelf();
         super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onDestroy() {
+        sRunning = false;
+        releaseWakeLock();
+        super.onDestroy();
     }
 
     @Override

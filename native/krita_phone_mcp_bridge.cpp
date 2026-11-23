@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -18,6 +19,8 @@
 #include <cstring>
 #include <ctime>
 #include <map>
+#include <memory>
+#include <signal.h>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -341,6 +344,7 @@ enum PenJoinStyle { MiterJoin = 0x00, BevelJoin = 0x40, RoundJoin = 0x80 };
 enum BrushStyle { NoBrush = 0, SolidPattern = 1 };
 enum FillRule { OddEvenFill = 0, WindingFill = 1 };
 enum AlignmentFlag { AlignLeft = 0x0001, AlignRight = 0x0002, AlignHCenter = 0x0004, AlignTop = 0x0020, AlignBottom = 0x0040, AlignVCenter = 0x0080, AlignCenter = 0x0084 };
+enum TextFlag { TextWordWrap = 0x1000 };
 enum TimerType { PreciseTimer = 0, CoarseTimer = 1, VeryCoarseTimer = 2 };
 enum FindChildOption { FindDirectChildrenOnly = 0x0, FindChildrenRecursively = 0x1 };
 enum ToolBarArea { LeftToolBarArea = 0x1, RightToolBarArea = 0x2, TopToolBarArea = 0x4, BottomToolBarArea = 0x8, AllToolBarAreas = 0xf };
@@ -348,6 +352,7 @@ enum DockWidgetArea { LeftDockWidgetArea = 0x1, RightDockWidgetArea = 0x2, TopDo
 enum Orientation { Horizontal = 0x1, Vertical = 0x2 };
 enum ImageConversionFlag { AutoColor = 0x00000000 };
 enum SizeMode { AbsoluteSize = 0, RelativeSize = 1 };
+enum ApplicationState { ApplicationSuspended = 0, ApplicationHidden = 1, ApplicationInactive = 2, ApplicationActive = 4 };
 }  // namespace Qt
 
 template <typename Enum>
@@ -629,6 +634,7 @@ struct QEvent {
         MouseButtonRelease = 3,
         Resize = 14,
         Show = 17,
+        ApplicationStateChange = 214,
         User = 1000
     };
     explicit QEvent(Type type);
@@ -690,6 +696,7 @@ struct QScreen : public QObject {
 
 struct QGuiApplication : public QCoreApplication {
     static QScreen *primaryScreen();
+    static Qt::ApplicationState applicationState();
 };
 
 struct QHighDpiScaling {
@@ -822,16 +829,33 @@ struct QPainterPath {
     void cubicTo(const QPointF &ctrlPt1, const QPointF &ctrlPt2, const QPointF &endPt);
     void quadTo(const QPointF &ctrlPt, const QPointF &endPt);
     void closeSubpath();
+    void setFillRule(Qt::FillRule fillRule);
 };
 
 struct QPainter {
     void *d;
     enum RenderHint { Antialiasing = 0x01, TextAntialiasing = 0x02, SmoothPixmapTransform = 0x04 };
+    enum CompositionMode {
+        CompositionMode_SourceOver = 0,
+        CompositionMode_DestinationOver = 1,
+        CompositionMode_Clear = 2,
+        CompositionMode_Source = 3,
+        CompositionMode_Plus = 12,
+        CompositionMode_Multiply = 13,
+        CompositionMode_Screen = 14,
+        CompositionMode_Overlay = 15,
+        CompositionMode_Darken = 16,
+        CompositionMode_Lighten = 17,
+        CompositionMode_HardLight = 20,
+        CompositionMode_SoftLight = 21,
+        CompositionMode_Difference = 22
+    };
     QPainter();
     ~QPainter();
     bool begin(QPaintDevice *paintDevice);
     bool end();
     void setRenderHint(RenderHint hint, bool on = true);
+    void setCompositionMode(CompositionMode mode);
     void setPen(const QPen &pen);
     void setPen(Qt::PenStyle style);
     void setBrush(const QBrush &brush);
@@ -846,6 +870,7 @@ struct QPainter {
     void drawEllipse(const QRectF &r);
     void drawPolygon(const QPointF *points, int pointCount, Qt::FillRule fillRule = Qt::OddEvenFill);
     void drawPolyline(const QPointF *points, int pointCount);
+    void drawPath(const QPainterPath &path);
     void drawText(const QRectF &r, int flags, const QString &text, QRectF *br = nullptr);
     void drawImage(const QRectF &targetRect, const QImage &image, const QRectF &sourceRect, QFlags<Qt::ImageConversionFlag> flags = Qt::AutoColor);
 };
@@ -1168,25 +1193,52 @@ QMetaObject DummyTrivialInterface::staticMetaObject = {
 };
 
 // ============================================================================
-// Bridge State & Synchronization
+// Bridge State & Synchronization (Heap-Refcounted Requests, Zero Use-After-Free)
 // ============================================================================
 struct McpRequest {
     std::string req_json;
     std::string resp_json;
     bool done = false;
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+    std::atomic<bool> cancelled{false};
+    int timeout_ms = 45000;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+
+    McpRequest() {
+        pthread_mutex_init(&mu, nullptr);
+        pthread_condattr_t attr;
+        pthread_condattr_init(&attr);
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        pthread_cond_init(&cv, &attr);
+        pthread_condattr_destroy(&attr);
+    }
+
+    ~McpRequest() {
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+    }
 };
 
 struct McpEvent : public QEvent {
-    McpRequest *req;
-    explicit McpEvent(McpRequest *r) : QEvent(static_cast<QEvent::Type>(QEvent::User + 101)), req(r) {}
+    std::shared_ptr<McpRequest> req;
+    explicit McpEvent(std::shared_ptr<McpRequest> r)
+        : QEvent(static_cast<QEvent::Type>(QEvent::User + 101)), req(std::move(r)) {}
 };
 
 static const QEvent::Type kInitEventType = static_cast<QEvent::Type>(QEvent::User + 100);
 static const QEvent::Type kMcpEventType = static_cast<QEvent::Type>(QEvent::User + 101);
 static double g_phone_scale = 1.55;
-static bool g_fgs_active = false;
+static std::atomic<bool> g_fgs_active{false};
+static std::atomic<bool> g_ui_ready{false};
+static std::atomic<int> g_in_flight_requests{0};
+static std::atomic<uint64_t> g_total_requests{0};
+static std::atomic<int64_t> g_last_wakelock_ms{0};
+
+static int64_t monotonic_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+}
 
 namespace QtAndroidPrivate {
 jobject activity();
@@ -1284,6 +1336,222 @@ cleanup:
     return ok;
 }
 
+static bool is_android_foreground_service_running() {
+    JavaVM *vm = QtAndroidPrivate::javaVM();
+    jobject ctx = QtAndroidPrivate::activity();
+    if (!ctx) ctx = QtAndroidPrivate::context();
+    if (!vm || !ctx) return g_fgs_active.load();
+
+    JNIEnv *env = nullptr;
+    bool attached = false;
+    jint get_rc = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+    if (get_rc == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return g_fgs_active.load();
+        attached = true;
+    } else if (get_rc != JNI_OK || !env) {
+        return g_fgs_active.load();
+    }
+
+    bool running = g_fgs_active.load();
+    jclass ctxCls = env->GetObjectClass(ctx);
+    jobject loader = nullptr;
+    jclass loaderCls = nullptr;
+    jstring clsName = nullptr;
+    jclass fgsCls = nullptr;
+
+    if (ctxCls) {
+        jmethodID getCl = env->GetMethodID(ctxCls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+        if (getCl) loader = env->CallObjectMethod(ctx, getCl);
+    }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); goto done; }
+    if (loader) {
+        loaderCls = env->GetObjectClass(loader);
+        jmethodID loadCls = loaderCls ? env->GetMethodID(loaderCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+        clsName = env->NewStringUTF("org.krita.android.McpForegroundService");
+        if (loadCls && clsName) fgsCls = static_cast<jclass>(env->CallObjectMethod(loader, loadCls, clsName));
+    }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); goto done; }
+    if (fgsCls) {
+        jmethodID m = env->GetStaticMethodID(fgsCls, "isRunning", "()Z");
+        if (m) {
+            jboolean res = env->CallStaticBooleanMethod(fgsCls, m);
+            if (!env->ExceptionCheck()) {
+                running = (res == JNI_TRUE);
+                g_fgs_active.store(running);
+            } else {
+                env->ExceptionClear();
+            }
+        }
+    }
+done:
+    if (fgsCls) env->DeleteLocalRef(fgsCls);
+    if (clsName) env->DeleteLocalRef(clsName);
+    if (loaderCls) env->DeleteLocalRef(loaderCls);
+    if (loader) env->DeleteLocalRef(loader);
+    if (ctxCls) env->DeleteLocalRef(ctxCls);
+    if (attached) vm->DetachCurrentThread();
+    return running;
+}
+
+static void touch_android_wakelock(int64_t duration_ms = 600000) {
+    int64_t now = monotonic_ms();
+    int64_t last = g_last_wakelock_ms.load();
+    if (last > 0 && (now - last) < 60000) return;
+    g_last_wakelock_ms.store(now);
+
+    JavaVM *vm = QtAndroidPrivate::javaVM();
+    jobject ctx = QtAndroidPrivate::activity();
+    if (!ctx) ctx = QtAndroidPrivate::context();
+    if (!vm || !ctx) return;
+
+    JNIEnv *env = nullptr;
+    bool attached = false;
+    jint get_rc = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+    if (get_rc == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        attached = true;
+    } else if (get_rc != JNI_OK || !env) {
+        return;
+    }
+
+    jclass ctxCls = env->GetObjectClass(ctx);
+    jobject loader = nullptr;
+    jclass loaderCls = nullptr;
+    jstring clsName = nullptr;
+    jclass fgsCls = nullptr;
+    if (ctxCls) {
+        jmethodID getCl = env->GetMethodID(ctxCls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+        if (getCl) loader = env->CallObjectMethod(ctx, getCl);
+    }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); goto done_wl; }
+    if (loader) {
+        loaderCls = env->GetObjectClass(loader);
+        jmethodID loadCls = loaderCls ? env->GetMethodID(loaderCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+        clsName = env->NewStringUTF("org.krita.android.McpForegroundService");
+        if (loadCls && clsName) fgsCls = static_cast<jclass>(env->CallObjectMethod(loader, loadCls, clsName));
+    }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); goto done_wl; }
+    if (fgsCls) {
+        jmethodID m = env->GetStaticMethodID(fgsCls, "touchWakeLock", "(Landroid/content/Context;J)V");
+        if (m) {
+            env->CallStaticVoidMethod(fgsCls, m, ctx, static_cast<jlong>(duration_ms));
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+    }
+done_wl:
+    if (fgsCls) env->DeleteLocalRef(fgsCls);
+    if (clsName) env->DeleteLocalRef(clsName);
+    if (loaderCls) env->DeleteLocalRef(loaderCls);
+    if (loader) env->DeleteLocalRef(loader);
+    if (ctxCls) env->DeleteLocalRef(ctxCls);
+    if (attached) vm->DetachCurrentThread();
+}
+
+static QPainter::CompositionMode composition_mode_from_name(const std::string &m) {
+    if (m == "clear") return QPainter::CompositionMode_Clear;
+    if (m == "source") return QPainter::CompositionMode_Source;
+    if (m == "plus" || m == "add") return QPainter::CompositionMode_Plus;
+    if (m == "multiply") return QPainter::CompositionMode_Multiply;
+    if (m == "screen") return QPainter::CompositionMode_Screen;
+    if (m == "overlay") return QPainter::CompositionMode_Overlay;
+    if (m == "darken") return QPainter::CompositionMode_Darken;
+    if (m == "lighten") return QPainter::CompositionMode_Lighten;
+    if (m == "hard_light") return QPainter::CompositionMode_HardLight;
+    if (m == "soft_light") return QPainter::CompositionMode_SoftLight;
+    if (m == "difference") return QPainter::CompositionMode_Difference;
+    return QPainter::CompositionMode_SourceOver;
+}
+
+static bool parse_svg_path_into(const std::string &d, QPainterPath &path, double ox = 0.0, double oy = 0.0) {
+    size_t i = 0, n = d.size();
+    auto skip_sep = [&]() {
+        while (i < n && (std::isspace(static_cast<unsigned char>(d[i])) || d[i] == ',')) ++i;
+    };
+    auto read_num = [&](double &out) -> bool {
+        skip_sep();
+        if (i >= n) return false;
+        const char *start = d.c_str() + i;
+        char *end = nullptr;
+        double v = std::strtod(start, &end);
+        if (end == start) return false;
+        out = v;
+        i = static_cast<size_t>(end - d.c_str());
+        return true;
+    };
+
+    double cx = 0.0, cy = 0.0, sx = 0.0, sy = 0.0;
+    char cmd = 0;
+    bool any = false;
+    while (true) {
+        skip_sep();
+        if (i >= n) break;
+        char ch = d[i];
+        if (std::isalpha(static_cast<unsigned char>(ch))) {
+            cmd = ch;
+            ++i;
+        } else if (!cmd) {
+            break;
+        }
+
+        if (cmd == 'Z' || cmd == 'z') {
+            path.closeSubpath();
+            cx = sx;
+            cy = sy;
+            cmd = 0;
+            any = true;
+            continue;
+        }
+
+        bool rel = std::islower(static_cast<unsigned char>(cmd)) != 0;
+        char uc = static_cast<char>(std::toupper(static_cast<unsigned char>(cmd)));
+        if (uc == 'M' || uc == 'L') {
+            double x = 0, y = 0;
+            if (!read_num(x) || !read_num(y)) break;
+            if (rel) { x += cx; y += cy; }
+            if (uc == 'M') {
+                path.moveTo(QPointF(x - ox, y - oy));
+                sx = x; sy = y;
+                cmd = rel ? 'l' : 'L';
+            } else {
+                path.lineTo(QPointF(x - ox, y - oy));
+            }
+            cx = x; cy = y;
+            any = true;
+        } else if (uc == 'H') {
+            double x = 0;
+            if (!read_num(x)) break;
+            if (rel) x += cx;
+            path.lineTo(QPointF(x - ox, cy - oy));
+            cx = x;
+            any = true;
+        } else if (uc == 'V') {
+            double y = 0;
+            if (!read_num(y)) break;
+            if (rel) y += cy;
+            path.lineTo(QPointF(cx - ox, y - oy));
+            cy = y;
+            any = true;
+        } else if (uc == 'Q') {
+            double x1 = 0, y1 = 0, x = 0, y = 0;
+            if (!read_num(x1) || !read_num(y1) || !read_num(x) || !read_num(y)) break;
+            if (rel) { x1 += cx; y1 += cy; x += cx; y += cy; }
+            path.quadTo(QPointF(x1 - ox, y1 - oy), QPointF(x - ox, y - oy));
+            cx = x; cy = y;
+            any = true;
+        } else if (uc == 'C') {
+            double x1 = 0, y1 = 0, x2 = 0, y2 = 0, x = 0, y = 0;
+            if (!read_num(x1) || !read_num(y1) || !read_num(x2) || !read_num(y2) || !read_num(x) || !read_num(y)) break;
+            if (rel) { x1 += cx; y1 += cy; x2 += cx; y2 += cy; x += cx; y += cy; }
+            path.cubicTo(QPointF(x1 - ox, y1 - oy), QPointF(x2 - ox, y2 - oy), QPointF(x - ox, y - oy));
+            cx = x; cy = y;
+            any = true;
+        } else {
+            break;
+        }
+    }
+    return any;
+}
+
 static std::string read_scale_config() {
     FILE *f = std::fopen("/sdcard/Android/data/org.krita/files/krita_phone_scale.txt", "r");
     if (!f) f = std::fopen("/storage/emulated/0/Android/data/org.krita/files/krita_phone_scale.txt", "r");
@@ -1374,6 +1642,33 @@ class KritaPhoneMcpBridge : public QObject {
     bool last_portrait_ = true;
     QMainWindow *main_win_ = nullptr;
     QToolBar *quick_bar_ = nullptr;
+    Document *bg_doc_ = nullptr;
+    bool bg_doc_needs_view_ = false;
+    std::vector<Document *> pending_view_docs_;
+
+    Document *resolve_active_doc(Krita *k) {
+        if (bg_doc_needs_view_ && bg_doc_) return bg_doc_;
+        if (k) {
+            if (Document *d = k->activeDocument()) return d;
+        }
+        return bg_doc_;
+    }
+
+    void attach_pending_views() {
+        if (QGuiApplication::applicationState() != Qt::ApplicationActive) return;
+        if (pending_view_docs_.empty()) return;
+        Krita *k = Krita::instance();
+        if (!k || !k->activeWindow()) return;
+        Window *win = k->activeWindow();
+        size_t count = pending_view_docs_.size();
+        for (Document *d : pending_view_docs_) {
+            if (d) win->addView(d);
+        }
+        if (bg_doc_) k->setActiveDocument(bg_doc_);
+        pending_view_docs_.clear();
+        bg_doc_needs_view_ = false;
+        LOGI("Attached %zu deferred background document view(s) on resume", count);
+    }
 
     QToolButton *btn_dockers_ = nullptr;
     QToolButton *btn_canvas_ = nullptr;
@@ -1381,6 +1676,7 @@ class KritaPhoneMcpBridge : public QObject {
     QToolButton *btn_undo_ = nullptr;
     QToolButton *btn_redo_ = nullptr;
     QToolButton *btn_zoom_ = nullptr;
+    QToolButton *btn_save_ = nullptr;
     QToolButton *btn_mcp_ = nullptr;
 
     void show_toast(const std::string &msg) {
@@ -1470,8 +1766,8 @@ class KritaPhoneMcpBridge : public QObject {
         quick_bar_->setMovable(false);
         quick_bar_->setIconSize(QSize(18, 18));
         quick_bar_->setStyleSheet(QString(
-            "QToolBar { background: #262626; border-bottom: 1px solid #404040; spacing: 4px; padding: 2px; }"
-            "QToolButton { background: #383838; color: #f0f0f0; border: 1px solid #555555; border-radius: 4px; padding: 3px 7px; font-size: 11px; }"
+            "QToolBar { background: #222228; border-bottom: 1px solid #3c3c48; spacing: 5px; padding: 3px; }"
+            "QToolButton { background: #343440; color: #f2f2f7; border: 1px solid #525264; border-radius: 5px; padding: 5px 9px; min-height: 26px; font-size: 11px; }"
             "QToolButton:pressed { background: #5a8dee; }"
         ));
 
@@ -1489,7 +1785,11 @@ class KritaPhoneMcpBridge : public QObject {
         btn_undo_ = make_btn("Undo");
         btn_redo_ = make_btn("Redo");
         btn_zoom_ = make_btn("FitZoom");
+        btn_save_ = make_btn("Save");
         btn_mcp_ = make_btn("MCP:9876");
+        btn_mcp_->setStyleSheet(QString(
+            "QToolButton { background: #1f4d36; color: #d1fae5; border: 1px solid #34d399; border-radius: 5px; padding: 5px 9px; min-height: 26px; font-size: 11px; }"
+        ));
 
         mw->addToolBar(Qt::TopToolBarArea, quick_bar_);
         quick_bar_->show();
@@ -1506,6 +1806,7 @@ class KritaPhoneMcpBridge : public QObject {
 
         main_win_ = mw;
         ui_initialized_ = true;
+        g_ui_ready.store(true);
         if (timer_id_) {
             killTimer(timer_id_);
             timer_id_ = 0;
@@ -1521,7 +1822,7 @@ class KritaPhoneMcpBridge : public QObject {
     }
 
     // Execute a single MCP JSON request on the Qt main thread
-    std::string dispatch_command(const std::string &raw) {
+    std::string dispatch_command(const std::string &raw, bool defer_refresh = false) {
         json::Value req;
         if (!json::parse(raw, req) || !req.is_object()) {
             return json::dump(json::Object{
@@ -1538,14 +1839,27 @@ class KritaPhoneMcpBridge : public QObject {
             return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Krita::instance() is null")}});
         }
 
+        auto maybe_refresh = [&](Document *d) {
+            if (d && !defer_refresh) d->refreshProjection();
+        };
+
         json::Object result;
         try {
             if (cmd == "ping" || cmd == "get_krita_info") {
+                bool fgs_live = is_android_foreground_service_running();
                 result["krita_version"] = json::Value(k->version().toStd());
                 result["ui_ready"] = json::Value(ui_initialized_);
                 result["phone_scale"] = json::Value(g_phone_scale);
                 result["mcp_port"] = json::Value(9876);
-                result["foreground_service_active"] = json::Value(g_fgs_active);
+                result["foreground_service_active"] = json::Value(fgs_live);
+                Qt::ApplicationState app_st = QGuiApplication::applicationState();
+                const char *st_name = (app_st == Qt::ApplicationActive) ? "active"
+                    : (app_st == Qt::ApplicationInactive) ? "inactive"
+                    : (app_st == Qt::ApplicationHidden) ? "hidden" : "suspended";
+                result["app_state"] = json::Value(st_name);
+                result["deferred_views_count"] = json::Value(static_cast<int>(pending_view_docs_.size()));
+                result["in_flight_requests"] = json::Value(g_in_flight_requests.load());
+                result["total_requests"] = json::Value(static_cast<double>(g_total_requests.load()));
                 if (QScreen *scr = QGuiApplication::primaryScreen()) {
                     QRect sg = scr->geometry();
                     QRect ag = scr->availableGeometry();
@@ -1559,7 +1873,7 @@ class KritaPhoneMcpBridge : public QObject {
                 }
                 QList<Document *> docs = k->documents();
                 result["open_documents_count"] = json::Value(docs.size());
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (doc) {
                     result["active_document"] = json::Object{
                         {"name", json::Value(doc->name().toStd())},
@@ -1588,7 +1902,7 @@ class KritaPhoneMcpBridge : public QObject {
                     result["active_view"] = json::Value(std::move(vobj));
                 }
             } else if (cmd == "get_document_info") {
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 result["name"] = json::Value(doc->name().toStd());
                 result["file_name"] = json::Value(doc->fileName().toStd());
@@ -1603,13 +1917,16 @@ class KritaPhoneMcpBridge : public QObject {
                 if (doc->activeNode()) result["active_layer"] = json::Value(doc->activeNode()->name().toStd());
                 result["layers"] = serialize_node(doc->rootNode(), true);
             } else if (cmd == "get_layer_info") {
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
+                doc->waitForDone();
                 Node *n = resolve_target_node(doc, params);
                 if (!n) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Layer not found")}});
                 result["layer"] = serialize_node(n, true);
-                if (void *vl = n->qt_metacast("VectorLayer")) {
-                    result["svg"] = json::Value(static_cast<VectorLayer *>(vl)->toSvg().toStd());
+                if (params.get("include_svg").as_bool(false)) {
+                    if (void *vl = n->qt_metacast("VectorLayer")) {
+                        result["svg"] = json::Value(static_cast<VectorLayer *>(vl)->toSvg().toStd());
+                    }
                 }
             } else if (cmd == "create_document") {
                 int w = std::max(1, params.get("width").as_int(1080));
@@ -1624,11 +1941,19 @@ class KritaPhoneMcpBridge : public QObject {
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("createDocument returned null")}});
                 std::string bg = params.get("background_color").as_string();
                 if (!bg.empty()) doc->setBackgroundColor(parseColor(bg, QColor(Qt::white)));
-                if (k->activeWindow()) {
+                bool in_fg = (QGuiApplication::applicationState() == Qt::ApplicationActive);
+                if (in_fg && k->activeWindow()) {
                     k->activeWindow()->addView(doc);
+                    k->setActiveDocument(doc);
+                    bg_doc_ = doc;
+                    bg_doc_needs_view_ = false;
+                } else {
+                    bg_doc_ = doc;
+                    bg_doc_needs_view_ = true;
+                    pending_view_docs_.push_back(doc);
+                    result["deferred_view"] = json::Value(true);
                 }
-                k->setActiveDocument(doc);
-                doc->refreshProjection();
+                maybe_refresh(doc);
                 result["name"] = json::Value(doc->name().toStd());
                 result["width"] = json::Value(doc->width());
                 result["height"] = json::Value(doc->height());
@@ -1637,13 +1962,23 @@ class KritaPhoneMcpBridge : public QObject {
                 if (path.empty()) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Missing file_path")}});
                 Document *doc = k->openDocument(QString(path));
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Failed to open document")}});
-                if (k->activeWindow()) k->activeWindow()->addView(doc);
-                k->setActiveDocument(doc);
+                bool in_fg = (QGuiApplication::applicationState() == Qt::ApplicationActive);
+                if (in_fg && k->activeWindow()) {
+                    k->activeWindow()->addView(doc);
+                    k->setActiveDocument(doc);
+                    bg_doc_ = doc;
+                    bg_doc_needs_view_ = false;
+                } else {
+                    bg_doc_ = doc;
+                    bg_doc_needs_view_ = true;
+                    pending_view_docs_.push_back(doc);
+                    result["deferred_view"] = json::Value(true);
+                }
                 result["name"] = json::Value(doc->name().toStd());
                 result["width"] = json::Value(doc->width());
                 result["height"] = json::Value(doc->height());
             } else if (cmd == "save_document" || cmd == "export_image") {
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 std::string path = params.get("file_path").as_string();
                 doc->waitForDone();
@@ -1681,7 +2016,7 @@ class KritaPhoneMcpBridge : public QObject {
                 result["saved"] = json::Value(ok);
                 result["file_path"] = json::Value(path);
             } else if (cmd == "create_layer") {
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 std::string lname = params.get("name").as_string("Layer");
                 std::string ltype = params.get("type").as_string("paintlayer");
@@ -1714,7 +2049,7 @@ class KritaPhoneMcpBridge : public QObject {
                 doc->refreshProjection();
                 result["layer"] = serialize_node(n, false);
             } else if (cmd == "modify_layer") {
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 Node *n = resolve_target_node(doc, params);
                 if (!n) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Layer not found")}});
@@ -1783,7 +2118,7 @@ class KritaPhoneMcpBridge : public QObject {
                 result["opacity"] = json::Value(v->paintingOpacity());
                 result["eraser_mode"] = json::Value(v->eraserMode());
             } else if (cmd == "paint_strokes") {
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 Node *n = resolve_target_node(doc, params);
                 if (!n) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Layer not found")}});
@@ -1832,8 +2167,9 @@ class KritaPhoneMcpBridge : public QObject {
                 doc->refreshProjection();
                 result["painted_count"] = json::Value(count);
             } else if (cmd == "draw_shapes") {
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
+                doc->waitForDone();
                 Node *n = resolve_target_node(doc, params);
                 if (!n) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Layer not found")}});
                 int rx = params.get("region_x").as_int(0);
@@ -1858,13 +2194,18 @@ class KritaPhoneMcpBridge : public QObject {
                 const json::Value &shapes = params.get("shapes");
                 if (shapes.is_array()) {
                     for (const auto &sh : shapes.a) {
-                        std::string kind = sh.get("kind").as_string("rect");
+                        std::string kind = sh.get("kind").as_string();
+                        if (kind.empty()) kind = sh.get("type").as_string("rect");
                         double opacity = sh.get("opacity").as_double(1.0);
                         painter.setOpacity(opacity);
+                        painter.setCompositionMode(composition_mode_from_name(sh.get("blend_mode").as_string("source_over")));
+
+                        std::string stroke_str = sh.has("stroke_color") ? sh.get("stroke_color").as_string() : sh.get("stroke").as_string();
+                        std::string fill_str = sh.has("fill_color") ? sh.get("fill_color").as_string() : sh.get("fill").as_string();
 
                         // Configure Pen
-                        if (sh.has("stroke_color") && !sh.get("stroke_color").as_string().empty()) {
-                            QPen pen(parseColor(sh.get("stroke_color").as_string()));
+                        if (!stroke_str.empty()) {
+                            QPen pen(parseColor(stroke_str));
                             pen.setWidthF(sh.get("stroke_width").as_double(2.0));
                             pen.setCapStyle(Qt::RoundCap);
                             pen.setJoinStyle(Qt::RoundJoin);
@@ -1879,7 +2220,7 @@ class KritaPhoneMcpBridge : public QObject {
                             std::string gtype = g.get("type").as_string("linear");
                             const auto &stops = g.get("stops");
                             if (gtype == "radial") {
-                                QRadialGradient rg(QPointF(g.get("cx").as_double(rw / 2.0), g.get("cy").as_double(rh / 2.0)),
+                                QRadialGradient rg(QPointF(g.get("cx").as_double(rw / 2.0) - rx, g.get("cy").as_double(rh / 2.0) - ry),
                                                    g.get("radius").as_double(std::min(rw, rh) / 2.0));
                                 if (stops.is_array()) {
                                     for (const auto &st : stops.a) {
@@ -1888,8 +2229,8 @@ class KritaPhoneMcpBridge : public QObject {
                                 }
                                 painter.setBrush(QBrush(rg));
                             } else {
-                                QLinearGradient lg(QPointF(g.get("x1").as_double(0), g.get("y1").as_double(0)),
-                                                   QPointF(g.get("x2").as_double(rw), g.get("y2").as_double(rh)));
+                                QLinearGradient lg(QPointF(g.get("x1").as_double(0) - rx, g.get("y1").as_double(0) - ry),
+                                                   QPointF(g.get("x2").as_double(rw) - rx, g.get("y2").as_double(rh) - ry));
                                 if (stops.is_array()) {
                                     for (const auto &st : stops.a) {
                                         lg.setColorAt(st.get("pos").as_double(0.0), parseColor(st.get("color").as_string("#000000")));
@@ -1897,8 +2238,8 @@ class KritaPhoneMcpBridge : public QObject {
                                 }
                                 painter.setBrush(QBrush(lg));
                             }
-                        } else if (sh.has("fill_color") && !sh.get("fill_color").as_string().empty()) {
-                            painter.setBrush(QBrush(parseColor(sh.get("fill_color").as_string())));
+                        } else if (!fill_str.empty()) {
+                            painter.setBrush(QBrush(parseColor(fill_str)));
                         } else {
                             painter.setBrush(Qt::NoBrush);
                         }
@@ -1908,7 +2249,7 @@ class KritaPhoneMcpBridge : public QObject {
                             if (sh.has("gradient")) {
                                 painter.drawRects(&full, 1);
                             } else {
-                                painter.fillRect(full, parseColor(sh.get("fill_color").as_string("#ffffff")));
+                                painter.fillRect(full, parseColor(fill_str.empty() ? "#ffffff" : fill_str));
                             }
                             ++drawn;
                         } else if (kind == "rect") {
@@ -1922,9 +2263,10 @@ class KritaPhoneMcpBridge : public QObject {
                             painter.drawEllipse(r);
                             ++drawn;
                         } else if (kind == "line") {
-                            if (!sh.has("stroke_color")) {
+                            if (stroke_str.empty()) {
                                 QPen pen(parseColor(sh.get("color").as_string("#000000")));
                                 pen.setWidthF(sh.get("stroke_width").as_double(2.0));
+                                pen.setCapStyle(Qt::RoundCap);
                                 painter.setPen(pen);
                             }
                             QPointF pair[2] = {
@@ -1943,27 +2285,54 @@ class KritaPhoneMcpBridge : public QObject {
                                 else painter.drawPolyline(pts.data(), static_cast<int>(pts.size()));
                                 ++drawn;
                             }
+                        } else if (kind == "path") {
+                            std::string d_str = sh.get("d").as_string();
+                            if (!d_str.empty()) {
+                                QPainterPath p;
+                                if (sh.get("fill_rule").as_string() == "winding") p.setFillRule(Qt::WindingFill);
+                                if (parse_svg_path_into(d_str, p, rx, ry)) {
+                                    painter.drawPath(p);
+                                    ++drawn;
+                                }
+                            }
                         } else if (kind == "text") {
                             QFont f(QString(sh.get("font_family").as_string("Sans Serif")), -1, -1, sh.get("italic").as_bool(false));
                             f.setPixelSize(sh.get("font_size").as_int(32));
                             if (sh.get("bold").as_bool(false)) f.setWeight(75);
                             painter.setFont(f);
-                            QPen tpen(parseColor(sh.get("color").as_string(sh.get("fill_color").as_string("#ffffff"))));
+                            std::string tcol = sh.get("color").as_string();
+                            if (tcol.empty()) tcol = fill_str.empty() ? "#ffffff" : fill_str;
+                            QPen tpen(parseColor(tcol));
                             painter.setPen(tpen);
+                            int flags = 0;
+                            std::string halign = sh.get("align").as_string("left");
+                            if (halign == "center") flags |= Qt::AlignHCenter;
+                            else if (halign == "right") flags |= Qt::AlignRight;
+                            else flags |= Qt::AlignLeft;
+                            std::string valign = sh.get("valign").as_string("top");
+                            if (valign == "center" || valign == "middle") flags |= Qt::AlignVCenter;
+                            else if (valign == "bottom") flags |= Qt::AlignBottom;
+                            else flags |= Qt::AlignTop;
+                            if (sh.get("word_wrap").as_bool(true)) flags |= Qt::TextWordWrap;
                             QRectF r(sh.get("x").as_double() - rx, sh.get("y").as_double() - ry,
                                      sh.get("width").as_double(rw), sh.get("height").as_double(rh));
-                            painter.drawText(r, Qt::AlignLeft | Qt::AlignTop, QString(sh.get("text").as_string()));
+                            painter.drawText(r, flags, QString(sh.get("text").as_string()));
                             ++drawn;
                         }
                     }
                 }
                 painter.end();
                 n->setPixelData(px, rx, ry, rw, rh);
-                doc->refreshProjection();
+                maybe_refresh(doc);
                 result["drawn_count"] = json::Value(drawn);
             } else if (cmd == "add_vector_svg") {
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
+                std::string svg = params.get("svg").as_string();
+                if (svg.empty() || svg.find("<svg") == std::string::npos) {
+                    return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Invalid SVG: missing <svg> root")}});
+                }
+                doc->waitForDone();
                 Node *n = resolve_target_node(doc, params);
                 void *vl = n ? n->qt_metacast("VectorLayer") : nullptr;
                 if (!vl) {
@@ -1973,12 +2342,12 @@ class KritaPhoneMcpBridge : public QObject {
                     doc->setActiveNode(new_vl);
                     vl = new_vl;
                 }
-                std::string svg = params.get("svg").as_string();
                 QList<Shape *> shapes = static_cast<VectorLayer *>(vl)->addShapesFromSvg(QString(svg));
-                doc->refreshProjection();
+                doc->waitForDone();
+                maybe_refresh(doc);
                 result["shapes_added"] = json::Value(shapes.size());
             } else if (cmd == "apply_filter") {
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 Node *n = resolve_target_node(doc, params);
                 if (!n) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Layer not found")}});
@@ -2000,7 +2369,7 @@ class KritaPhoneMcpBridge : public QObject {
                 doc->refreshProjection();
                 result["applied"] = json::Value(ok);
             } else if (cmd == "manage_selection") {
-                Document *doc = k->activeDocument();
+                Document *doc = resolve_active_doc(k);
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 std::string op = params.get("operation").as_string("select_rect");
                 Selection *sel = doc->selection();
@@ -2100,30 +2469,73 @@ class KritaPhoneMcpBridge : public QObject {
                 std::string target = params.get("target").as_string("canvas");
                 int max_dim = params.get("max_dimension").as_int(1024);
                 std::string out_path = params.get("output_path").as_string("/data/user/0/com.agy/files/.gemini/krita_screenshot.png");
+                std::string fmt = params.get("format").as_string("png");
+                bool is_jpg = (fmt == "jpeg" || fmt == "jpg" || fmt == "JPEG" || fmt == "JPG");
+                const char *qt_fmt = is_jpg ? "JPEG" : "PNG";
+                int quality = params.get("quality").as_int(is_jpg ? 85 : -1);
 
                 QImage img;
-                if (target == "window" && main_win_) {
+                if (target == "window" && main_win_ && QGuiApplication::applicationState() == Qt::ApplicationActive) {
                     QPixmap pm = main_win_->grab();
                     img = pm.toImage();
                 } else {
-                    Document *doc = k->activeDocument();
+                    if (target == "window") result["fallback_target"] = json::Value("canvas");
+                    Document *doc = resolve_active_doc(k);
                     if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
+                    doc->waitForDone();
                     img = doc->projection(0, 0, doc->width(), doc->height());
                 }
                 if (max_dim > 0) {
                     img = img.scaled(QSize(max_dim, max_dim), Qt::KeepAspectRatio, Qt::SmoothTransformation);
                 }
-                QByteArray png_bytes;
-                QBuffer buf(&png_bytes);
+                QByteArray img_bytes;
+                QBuffer buf(&img_bytes);
                 buf.open(QIODevice::WriteOnly);
-                img.save(&buf, "PNG");
+                img.save(&buf, qt_fmt, quality);
                 buf.close();
-                if (!out_path.empty()) img.save(QString(out_path), "PNG");
 
-                QByteArray b64 = png_bytes.toBase64();
+                QByteArray b64 = img_bytes.toBase64();
                 result["file_path"] = json::Value(out_path);
+                result["mime_type"] = json::Value(is_jpg ? "image/jpeg" : "image/png");
                 result["image_base64"] = json::Value(std::string(b64.constData(), static_cast<size_t>(b64.size())));
-                result["bytes"] = json::Value(png_bytes.size());
+                result["bytes"] = json::Value(img_bytes.size());
+            } else if (cmd == "batch_commands") {
+                const json::Value &cmds = params.get("commands");
+                if (!cmds.is_array()) {
+                    return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("'commands' must be an array")}});
+                }
+                bool refresh_once = params.get("refresh_once").as_bool(true);
+                bool continue_on_error = params.get("continue_on_error").as_bool(false);
+                json::Array results_arr;
+                int ok_count = 0;
+                for (const auto &item : cmds.a) {
+                    std::string sub_raw = json::dump(item);
+                    std::string sub_resp_str = dispatch_command(sub_raw, refresh_once);
+                    json::Value sub_resp;
+                    if (json::parse(sub_resp_str, sub_resp)) {
+                        results_arr.push_back(sub_resp);
+                        if (sub_resp.get("status").as_string() == "success") {
+                            ++ok_count;
+                        } else if (!continue_on_error) {
+                            result["results"] = json::Value(std::move(results_arr));
+                            result["completed_count"] = json::Value(ok_count);
+                            result["stopped_on_error"] = json::Value(true);
+                            if (refresh_once) {
+                                if (Document *doc = resolve_active_doc(k)) doc->refreshProjection();
+                            }
+                            return json::dump(json::Object{
+                                {"status", json::Value("error")},
+                                {"error", json::Value(sub_resp.get("error").as_string("Sub-command failed"))},
+                                {"result", json::Value(std::move(result))}
+                            });
+                        }
+                    }
+                }
+                if (refresh_once) {
+                    if (Document *doc = resolve_active_doc(k)) doc->refreshProjection();
+                }
+                result["results"] = json::Value(std::move(results_arr));
+                result["completed_count"] = json::Value(ok_count);
             } else if (cmd == "execute_krita_code") {
                 std::string code = params.get("code").as_string();
                 if (code.empty()) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Missing code")}});
@@ -2131,7 +2543,7 @@ class KritaPhoneMcpBridge : public QObject {
                 QJSValue glob = eng.globalObject();
                 QQmlEngine::setObjectOwnership(k, QQmlEngine::CppOwnership);
                 glob.setProperty(QString("Krita"), eng.newQObject(k));
-                if (Document *doc = k->activeDocument()) {
+                if (Document *doc = resolve_active_doc(k)) {
                     QQmlEngine::setObjectOwnership(doc, QQmlEngine::CppOwnership);
                     glob.setProperty(QString("activeDocument"), eng.newQObject(doc));
                     if (Node *an = doc->activeNode()) {
@@ -2158,7 +2570,7 @@ class KritaPhoneMcpBridge : public QObject {
                         {"error", json::Value(res.toString().toStd())}
                     });
                 }
-                if (Document *doc = k->activeDocument()) doc->refreshProjection();
+                if (Document *doc = resolve_active_doc(k)) doc->refreshProjection();
                 result["result"] = json::Value(res.toString().toStd());
             } else {
                 return json::dump(json::Object{
@@ -2201,16 +2613,29 @@ public:
                 }
                 return true;
             }
+            if (watched == btn_save_) { trigger_krita_action("file_save"); return true; }
             if (watched == btn_mcp_) {
-                if (!g_fgs_active) set_android_foreground_service(true, 9876);
-                char msg[112];
-                snprintf(msg, sizeof(msg), "Krita MCP Active on 127.0.0.1:9876 (Scale %.2fx, FGS %s)", g_phone_scale, g_fgs_active ? "ON" : "OFF");
+                bool fgs_live = is_android_foreground_service_running();
+                if (!fgs_live) fgs_live = set_android_foreground_service(true, 9876);
+                btn_mcp_->setStyleSheet(QString(
+                    fgs_live
+                        ? "QToolButton { background: #1f4d36; color: #d1fae5; border: 1px solid #34d399; border-radius: 5px; padding: 5px 9px; min-height: 26px; font-size: 11px; }"
+                        : "QToolButton { background: #6e3b12; color: #fef3c7; border: 1px solid #f59e0b; border-radius: 5px; padding: 5px 9px; min-height: 26px; font-size: 11px; }"
+                ));
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Krita MCP 127.0.0.1:9876 | Scale %.2fx | FGS %s | Reqs %llu",
+                         g_phone_scale, fgs_live ? "ON" : "OFF",
+                         static_cast<unsigned long long>(g_total_requests.load()));
                 show_toast(msg);
                 return true;
             }
         } else if (et == QEvent::Show) {
             if (watched->inherits("QDialog")) {
                 clamp_dialog_to_screen(static_cast<QWidget *>(watched));
+            }
+        } else if (et == QEvent::ApplicationStateChange) {
+            if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
+                attach_pending_views();
             }
         } else if (et == QEvent::Resize && watched == main_win_) {
             QRect fg = main_win_->frameGeometry();
@@ -2234,8 +2659,16 @@ public:
             start_polling();
         } else if (static_cast<int>(e->t) == static_cast<int>(kMcpEventType)) {
             McpEvent *me = static_cast<McpEvent *>(e);
-            McpRequest *req = me->req;
+            std::shared_ptr<McpRequest> req = me->req;
+            if (!req) return;
+            if (req->cancelled.load()) return;
+
+            g_in_flight_requests.fetch_add(1);
+            g_total_requests.fetch_add(1);
+            touch_android_wakelock(600000);
             std::string resp = dispatch_command(req->req_json);
+            g_in_flight_requests.fetch_sub(1);
+
             pthread_mutex_lock(&req->mu);
             req->resp_json = std::move(resp);
             req->done = true;
@@ -2245,18 +2678,28 @@ public:
     }
 };
 
-static KritaPhoneMcpBridge *g_bridge = nullptr;
+static std::atomic<KritaPhoneMcpBridge *> g_bridge{nullptr};
+static KisMainWindow *g_last_main_win = nullptr;
 
 static void *ui_init_thread(void *) {
     while (true) {
         if (KisPart::exists() && KisPart::instance()) {
             KisMainWindow *mw = KisPart::instance()->currentMainwindow();
             if (mw && QCoreApplication::instance()) {
-                LOGI("Found KisMainWindow=%p, attaching KritaPhoneMcpBridge to main thread", mw);
-                g_bridge = new KritaPhoneMcpBridge();
-                g_bridge->moveToThread(mw->thread());
-                QCoreApplication::postEvent(g_bridge, new QEvent(kInitEventType));
-                break;
+                if (!g_bridge.load()) {
+                    LOGI("Found KisMainWindow=%p, attaching KritaPhoneMcpBridge to main thread", mw);
+                    auto *br = new KritaPhoneMcpBridge();
+                    br->moveToThread(mw->thread());
+                    g_last_main_win = mw;
+                    g_bridge.store(br);
+                    QCoreApplication::postEvent(br, new QEvent(kInitEventType));
+                } else if (mw != g_last_main_win) {
+                    LOGI("Detected new KisMainWindow=%p, re-initializing UI", mw);
+                    g_last_main_win = mw;
+                    QCoreApplication::postEvent(g_bridge.load(), new QEvent(kInitEventType));
+                }
+                usleep(3000000);
+                continue;
             }
         }
         usleep(200000);
@@ -2264,14 +2707,40 @@ static void *ui_init_thread(void *) {
     return nullptr;
 }
 
+static bool send_all(int cfd, const std::string &data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+        ssize_t w = send(cfd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return false;
+        }
+        sent += static_cast<size_t>(w);
+    }
+    return true;
+}
+
 static void *handle_client_thread(void *arg) {
     int cfd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+    struct timeval tv{60, 0};
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     std::string buf;
-    char tmp[4096];
+    char tmp[8192];
+    static constexpr size_t kMaxFrameBytes = 32 * 1024 * 1024;
+
     while (true) {
         ssize_t n = recv(cfd, tmp, sizeof(tmp), 0);
-        if (n <= 0) break;
-        buf.append(tmp, static_cast<size_t>(n));
+        if (n < 0 && errno == EINTR) continue;
+        bool eof = (n <= 0);
+        if (n > 0) {
+            if (buf.size() + static_cast<size_t>(n) > kMaxFrameBytes) {
+                send_all(cfd, "{\"status\":\"error\",\"error\":\"Request exceeds 32MB limit\"}\n");
+                break;
+            }
+            buf.append(tmp, static_cast<size_t>(n));
+        }
 
         while (true) {
             size_t nl = buf.find('\n');
@@ -2279,95 +2748,136 @@ static void *handle_client_thread(void *arg) {
             if (nl != std::string::npos) {
                 line = buf.substr(0, nl);
                 buf.erase(0, nl + 1);
+            } else if (eof && !buf.empty()) {
+                line = std::move(buf);
+                buf.clear();
             } else {
-                json::Value probe;
-                if (!buf.empty() && json::parse(buf, probe)) {
-                    line = buf;
-                    buf.clear();
-                } else {
-                    break;
-                }
+                break;
             }
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
 
-            std::string resp;
-            if (!QCoreApplication::instance() || !g_bridge) {
-                json::Value probe;
-                if (json::parse(line, probe) && probe.get("command").as_string() == "ping") {
-                    resp = json::dump(json::Object{
-                        {"status", json::Value("success")},
-                        {"result", json::Object{{"ui_ready", json::Value(false)}, {"mcp_port", json::Value(9876)}}}
-                    });
-                } else {
-                    resp = json::dump(json::Object{
-                        {"status", json::Value("error")},
-                        {"error", json::Value("Krita Qt application still starting")}
-                    });
+            json::Value probe;
+            std::string cmd_name;
+            int timeout_ms = 45000;
+            if (json::parse(line, probe) && probe.is_object()) {
+                cmd_name = probe.get("command").as_string();
+                if (cmd_name.empty()) cmd_name = probe.get("type").as_string();
+                if (probe.has("timeout_ms")) {
+                    timeout_ms = std::max(100, std::min(180000, probe.get("timeout_ms").as_int(45000)));
                 }
-            } else {
-                McpRequest req;
-                req.req_json = std::move(line);
-                QCoreApplication::postEvent(g_bridge, new McpEvent(&req));
-                pthread_mutex_lock(&req.mu);
-                struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
-                ts.tv_sec += 12;
-                int rc = 0;
-                while (!req.done && rc != ETIMEDOUT) {
-                    rc = pthread_cond_timedwait(&req.cv, &req.mu, &ts);
-                }
-                if (req.done) {
-                    resp = std::move(req.resp_json);
-                } else {
-                    resp = json::dump(json::Object{
-                        {"status", json::Value("error")},
-                        {"error", json::Value("Timed out waiting for Krita main thread (12s)")}
-                    });
-                }
-                pthread_mutex_unlock(&req.mu);
             }
+
+            std::string resp;
+            KritaPhoneMcpBridge *br = g_bridge.load();
+            if (cmd_name == "ping") {
+                // Instant lock-free ping on TCP thread (<1ms), never blocked by Qt main thread
+                resp = json::dump(json::Object{
+                    {"status", json::Value("success")},
+                    {"result", json::Object{
+                        {"ui_ready", json::Value(g_ui_ready.load())},
+                        {"mcp_port", json::Value(9876)},
+                        {"foreground_service_active", json::Value(g_fgs_active.load())},
+                        {"in_flight_requests", json::Value(g_in_flight_requests.load())},
+                        {"total_requests", json::Value(static_cast<double>(g_total_requests.load()))}
+                    }}
+                });
+            } else if (!QCoreApplication::instance() || !br) {
+                resp = json::dump(json::Object{
+                    {"status", json::Value("error")},
+                    {"error", json::Value("Krita Qt application still starting")}
+                });
+            } else {
+                auto req = std::make_shared<McpRequest>();
+                req->req_json = std::move(line);
+                req->timeout_ms = timeout_ms;
+                QCoreApplication::postEvent(br, new McpEvent(req));
+
+                struct timespec ts;
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                int64_t total_ns = static_cast<int64_t>(ts.tv_nsec) + static_cast<int64_t>(timeout_ms) * 1000000LL;
+                ts.tv_sec += static_cast<time_t>(total_ns / 1000000000LL);
+                ts.tv_nsec = static_cast<long>(total_ns % 1000000000LL);
+
+                pthread_mutex_lock(&req->mu);
+                int rc = 0;
+                while (!req->done && rc != ETIMEDOUT) {
+                    rc = pthread_cond_timedwait(&req->cv, &req->mu, &ts);
+                }
+                if (req->done) {
+                    resp = std::move(req->resp_json);
+                } else {
+                    req->cancelled.store(true);
+                    char errbuf[128];
+                    snprintf(errbuf, sizeof(errbuf), "Timed out waiting for Krita main thread (%dms)", timeout_ms);
+                    resp = json::dump(json::Object{
+                        {"status", json::Value("error")},
+                        {"error", json::Value(errbuf)}
+                    });
+                }
+                pthread_mutex_unlock(&req->mu);
+            }
+
             resp.push_back('\n');
-            size_t sent = 0;
-            while (sent < resp.size()) {
-                ssize_t w = send(cfd, resp.data() + sent, resp.size() - sent, 0);
-                if (w <= 0) break;
-                sent += static_cast<size_t>(w);
+            if (!send_all(cfd, resp)) {
+                close(cfd);
+                return nullptr;
             }
         }
+        if (eof) break;
     }
     close(cfd);
     return nullptr;
 }
 
 static void *mcp_server_thread(void *) {
+    signal(SIGPIPE, SIG_IGN);
+
+    // Always start UI init watcher first so Smartphone UI & QuickBar initialize even if socket bind retries
+    pthread_t ui_th;
+    if (pthread_create(&ui_th, nullptr, ui_init_thread, nullptr) == 0) {
+        pthread_detach(ui_th);
+    }
+
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {
-        LOGE("socket() failed");
+        LOGE("socket() failed: %d", errno);
         return nullptr;
     }
     int opt = 1;
     setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#ifdef SO_REUSEPORT
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+#endif
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(9876);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    if (bind(sfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0 || listen(sfd, 16) < 0) {
-        LOGE("bind/listen on 127.0.0.1:9876 failed");
+    bool bound = false;
+    for (int attempt = 0; attempt < 60; ++attempt) {
+        if (bind(sfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0) {
+            bound = true;
+            break;
+        }
+        LOGE("bind 127.0.0.1:9876 attempt %d failed (errno=%d), retrying...", attempt + 1, errno);
+        usleep(500000);
+    }
+    if (!bound || listen(sfd, 32) < 0) {
+        LOGE("bind/listen on 127.0.0.1:9876 failed permanently (errno=%d)", errno);
         close(sfd);
         return nullptr;
     }
     LOGI("Krita MCP TCP server listening on 127.0.0.1:9876");
 
-    pthread_t ui_th;
-    if (pthread_create(&ui_th, nullptr, ui_init_thread, nullptr) == 0) {
-        pthread_detach(ui_th);
-    }
-
     while (true) {
         int cfd = accept(sfd, nullptr, nullptr);
-        if (cfd < 0) continue;
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            usleep(50000);
+            continue;
+        }
         pthread_t ct;
         if (pthread_create(&ct, nullptr, handle_client_thread, reinterpret_cast<void *>(static_cast<intptr_t>(cfd))) == 0) {
             pthread_detach(ct);

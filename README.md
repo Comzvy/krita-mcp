@@ -17,19 +17,19 @@ Modifikasi `krita-arm64-v8a-5.3.1.1-release-signed.apk` agar nyaman digunakan di
    - **Smartphone Quick-Bar** di atas layar: `Dockers`, `Canvas`, `PhoneFit`, `Undo`, `Redo`, `FitZoom`, `MCP:9876`.
 
 ## Arsitektur Krita MCP
-- **Native Bridge (`native/krita_phone_mcp_bridge.cpp` -> `libdummytrivialinterface_arm64-v8a.so`)**: Berjalan di dalam proses Krita, membuka TCP server di `127.0.0.1:9876`, dan mengeksekusi perintah secara sinkron di main thread Qt menggunakan `libkritalibkis`, `QPainter`, dan `QJSEngine`.
-- **MCP Server (`krita_mcp_server.py` / `krita-mcp`)**: Server MCP JSON-RPC 2.0 (`stdio`) yang terdaftar di `~/.gemini/config/mcp_config.json` dengan auto-launch Krita via `rish`.
+- **Native Bridge (`native/krita_phone_mcp_bridge.cpp` -> `libdummytrivialinterface_arm64-v8a.so`)**: Berjalan di dalam proses Krita, membuka TCP server di `127.0.0.1:9876` dengan `std::shared_ptr<McpRequest>` (bebas *use-after-free*), `ping` lock-free `<1ms`, `batch_commands`, dukungan `path` Bezier & `blend_mode` di `draw_shapes`, serta tombol **Save** + indikator FGS di Smartphone Quick-Bar.
+- **MCP Server (`krita_mcp_server.py` / `krita-mcp`)**: Server MCP JSON-RPC 2.0 (`stdio`, 19 tool) dengan koneksi TCP *keep-alive*, timeout adaptif per tool (20s–120s), dan auto-launch opsional via `rish`.
 
 ## Struktur Proyek
-- `android/org/krita/android/McpForegroundService.java`: Foreground Service (`specialUse`) untuk menjaga koneksi MCP tetap hidup di background.
+- `android/org/krita/android/McpForegroundService.java`: Foreground Service (`specialUse`) + timed `PARTIAL_WAKE_LOCK` untuk menjaga koneksi MCP tetap hidup di background.
 - `native/krita_phone_mcp_bridge.cpp`: Native C++ bridge (`libdummytrivialinterface_arm64-v8a.so`) untuk scaling smartphone, Quick-Bar, dialog clamping, dan TCP MCP server (`127.0.0.1:9876`).
-- `scripts/patch_manifest.py`: Patcher binary `AndroidManifest.xml` (`smallScreens`, `normalScreens`, `background_running`, izin & service FGS).
+- `scripts/patch_manifest.py`: Patcher binary `AndroidManifest.xml` (`smallScreens`, `normalScreens`, `background_running`, izin & service FGS + `WAKE_LOCK`).
 - `scripts/build_apk.py`: Repackage, `zipalign`, dan sign APK (`classes2.dex`, `AndroidManifest.xml`, `libdummytrivialinterface_arm64-v8a.so`).
+- `scripts/build_all.py`: Build pipeline satu perintah (manifest + `classes2.dex` + native C++ + verifikasi simbol + sign APK).
 - `scripts/draw_jojo_vs_dio.py`: Contoh script demo menggambar adegan manga JoJo vs DIO via Krita MCP.
-- `krita_mcp_server.py`: Server MCP JSON-RPC 2.0 (`stdio` + `--cli`) dengan 18 tool untuk Antigravity.
+- `krita_mcp_server.py`: Server MCP JSON-RPC 2.0 (`stdio` + `--cli`) dengan 19 tool untuk Antigravity.
 
 ## Cara Build Ulang
-1. `python3 scripts/patch_manifest.py`
-2. Compile `android/org/krita/android/McpForegroundService.java` dengan `javac --release 8` + `d8` -> `classes2.dex`
-3. Compile `native/krita_phone_mcp_bridge.cpp` dengan `clang++` -> `libdummytrivialinterface_arm64-v8a.so`
-4. `python3 scripts/build_apk.py`
+```bash
+python3 scripts/build_all.py
+```

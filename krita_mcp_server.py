@@ -7,48 +7,136 @@ embedded TCP MCP Bridge at 127.0.0.1:9876.
 """
 
 import argparse
+import base64
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 KRITA_HOST = os.environ.get("KRITA_MCP_HOST", "127.0.0.1")
 KRITA_PORT = int(os.environ.get("KRITA_MCP_PORT", "9876"))
 AUTO_LAUNCH = os.environ.get("KRITA_MCP_AUTO_LAUNCH", "1") != "0"
 
+HEAVY_COMMANDS = {"save_document", "export_image", "open_document", "apply_filter", "execute_krita_code", "batch_commands"}
+QUICK_COMMANDS = {"ping", "get_krita_info", "get_document_info", "get_layer_info"}
+
+
+def _default_timeout_for(command: str) -> float:
+    if command in HEAVY_COMMANDS:
+        return 120.0
+    if command in QUICK_COMMANDS:
+        return 20.0
+    return 45.0
+
+
 # ============================================================================
-# TCP Client to Krita Native Bridge (127.0.0.1:9876)
+# Persistent Keep-Alive TCP Client to Krita Native Bridge (127.0.0.1:9876)
 # ============================================================================
 
-def _tcp_exchange(payload: Dict[str, Any], timeout: float = 30.0) -> Dict[str, Any]:
-    raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-    with socket.create_connection((KRITA_HOST, KRITA_PORT), timeout=timeout) as sock:
-        sock.settimeout(timeout)
-        sock.sendall(raw)
-        chunks: List[bytes] = []
-        while True:
-            data = sock.recv(65536)
-            if not data:
-                break
-            chunks.append(data)
-            if b"\n" in data:
-                break
-        text = b"".join(chunks).decode("utf-8", errors="replace").strip()
-        if not text:
-            raise RuntimeError("Empty response from Krita bridge")
-        first_line = text.splitlines()[0]
-        return json.loads(first_line)
+class KritaBridgeClient:
+    def __init__(self, host: str, port: int) -> None:
+        self.host = host
+        self.port = port
+        self._lock = threading.Lock()
+        self._sock: Optional[socket.socket] = None
+        self._rx_buf = bytearray()
+
+    def _close_locked(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+            self._sock = None
+        self._rx_buf.clear()
+
+    def _connect_locked(self, timeout: float) -> socket.socket:
+        if self._sock is not None:
+            return self._sock
+        sock = socket.create_connection((self.host, self.port), timeout=timeout)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except Exception:
+            pass
+        self._sock = sock
+        self._rx_buf.clear()
+        return sock
+
+    def exchange(self, payload: Dict[str, Any], timeout: float = 45.0, retry_on_eof: bool = True) -> Dict[str, Any]:
+        raw = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._lock:
+            attempts = 2 if retry_on_eof else 1
+            last_err: Optional[Exception] = None
+            for attempt in range(attempts):
+                try:
+                    sock = self._connect_locked(min(timeout, 5.0))
+                    sock.settimeout(timeout)
+                    sock.sendall(raw)
+                    while True:
+                        nl = self._rx_buf.find(b"\n")
+                        if nl != -1:
+                            line = bytes(self._rx_buf[:nl]).decode("utf-8", errors="replace").strip()
+                            del self._rx_buf[: nl + 1]
+                            if not line:
+                                continue
+                            return json.loads(line)
+                        chunk = sock.recv(65536)
+                        if not chunk:
+                            if self._rx_buf:
+                                line = bytes(self._rx_buf).decode("utf-8", errors="replace").strip()
+                                self._close_locked()
+                                if line:
+                                    return json.loads(line)
+                            raise ConnectionResetError("Krita bridge closed connection")
+                        self._rx_buf.extend(chunk)
+                except (BrokenPipeError, ConnectionResetError, EOFError) as e:
+                    last_err = e
+                    self._close_locked()
+                    if attempt + 1 < attempts:
+                        continue
+                    raise
+                except Exception:
+                    self._close_locked()
+                    raise
+            raise RuntimeError(str(last_err))
+
+
+_CLIENT = KritaBridgeClient(KRITA_HOST, KRITA_PORT)
+
+
+def _tcp_exchange(payload: Dict[str, Any], timeout: float = 45.0) -> Dict[str, Any]:
+    cmd = str(payload.get("command", ""))
+    return _CLIENT.exchange(payload, timeout=timeout, retry_on_eof=(cmd in QUICK_COMMANDS))
 
 
 def _ensure_krita_running() -> None:
+    # 1. Fast non-blocking ping (<1ms on Krita TCP thread)
     try:
         resp = _tcp_exchange({"command": "ping"}, timeout=1.5)
         if resp.get("status") == "success" and resp.get("result", {}).get("ui_ready"):
             return
-    except Exception:
+        # TCP reachable but UI still starting -> wait without redundant am start
+        if resp.get("status") == "success":
+            deadline = time.time() + 35.0
+            while time.time() < deadline:
+                time.sleep(0.4)
+                try:
+                    r2 = _tcp_exchange({"command": "ping"}, timeout=1.5)
+                    if r2.get("status") == "success" and r2.get("result", {}).get("ui_ready"):
+                        return
+                except Exception:
+                    pass
+            raise RuntimeError("Krita is still initializing its main window; please try again in a few seconds.")
+    except ConnectionRefusedError:
+        pass
+    except OSError:
         pass
 
     if not AUTO_LAUNCH:
@@ -57,18 +145,24 @@ def _ensure_krita_running() -> None:
             "Please open Krita on your device."
         )
 
-    # Auto-launch Krita via Shizuku (rish) if available
-    try:
-        subprocess.run(
-            ["rish", "-c", "am start -n org.krita/org.krita.android.MainActivity"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5,
+    rish_bin = shutil.which("rish")
+    if rish_bin:
+        try:
+            subprocess.run(
+                [rish_bin, "-c", "am start -n org.krita/org.krita.android.MainActivity"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+            )
+        except Exception:
+            pass
+    else:
+        raise RuntimeError(
+            f"Krita is not running (connection refused on {KRITA_HOST}:{KRITA_PORT}) and 'rish' is unavailable. "
+            "Please open Krita manually once on your device."
         )
-    except Exception:
-        pass
 
-    deadline = time.time() + 18.0
+    deadline = time.time() + 35.0
     last_err: Optional[Exception] = None
     while time.time() < deadline:
         try:
@@ -85,9 +179,15 @@ def _ensure_krita_running() -> None:
     )
 
 
-def send_krita_command(command: str, params: Optional[Dict[str, Any]] = None, timeout: float = 30.0) -> Dict[str, Any]:
+def send_krita_command(command: str, params: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
     _ensure_krita_running()
-    resp = _tcp_exchange({"command": command, "params": params or {}}, timeout=timeout)
+    eff_timeout = timeout if timeout is not None else _default_timeout_for(command)
+    payload: Dict[str, Any] = {
+        "command": command,
+        "params": params or {},
+        "timeout_ms": int(eff_timeout * 1000),
+    }
+    resp = _tcp_exchange(payload, timeout=eff_timeout + 5.0)
     if resp.get("status") != "success":
         raise RuntimeError(resp.get("error", "Unknown error from Krita"))
     return resp.get("result", {})
@@ -125,7 +225,8 @@ TOOLS: List[Dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "layer_name": {"type": "string", "description": "Name of the layer to inspect. Defaults to active layer."}
+                "layer_name": {"type": "string", "description": "Name of the layer to inspect. Defaults to active layer."},
+                "include_svg": {"type": "boolean", "default": False, "description": "Include serialized SVG XML for vector layers."},
             },
         },
     },
@@ -152,7 +253,17 @@ TOOLS: List[Dict[str, Any]] = [
                 "output_path": {
                     "type": "string",
                     "default": "/data/user/0/com.agy/files/.gemini/krita_screenshot.png",
-                    "description": "Path to save the PNG screenshot.",
+                    "description": "Path to save the screenshot file.",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["png", "jpeg"],
+                    "default": "png",
+                    "description": "Image encoding format ('png' or 'jpeg').",
+                },
+                "quality": {
+                    "type": "integer",
+                    "description": "Compression quality (1-100, default 85 for JPEG).",
                 },
             },
         },
@@ -331,7 +442,9 @@ TOOLS: List[Dict[str, Any]] = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "kind": {"type": "string", "enum": ["fill", "rect", "ellipse", "circle", "line", "polygon", "polyline", "text"]},
+                            "kind": {"type": "string", "enum": ["fill", "rect", "ellipse", "circle", "line", "polygon", "polyline", "path", "text"]},
+                            "d": {"type": "string", "description": "SVG path data (M/L/H/V/Q/C/Z) when kind is 'path'."},
+                            "blend_mode": {"type": "string", "description": "Optional QPainter blend mode (source_over, multiply, screen, overlay, darken, lighten, difference)."},
                             "fill_color": {"type": "string"},
                             "stroke_color": {"type": "string"},
                             "stroke_width": {"type": "number"},
@@ -347,6 +460,9 @@ TOOLS: List[Dict[str, Any]] = [
                             "font_size": {"type": "integer"},
                             "bold": {"type": "boolean"},
                             "italic": {"type": "boolean"},
+                            "align": {"type": "string", "enum": ["left", "center", "right"]},
+                            "valign": {"type": "string", "enum": ["top", "center", "bottom"]},
+                            "word_wrap": {"type": "boolean", "default": True},
                             "color": {"type": "string"},
                             "gradient": {"type": "object"},
                         },
@@ -444,6 +560,32 @@ TOOLS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "name": "batch_commands",
+        "description": (
+            "Execute multiple Krita MCP commands sequentially in one round-trip on Krita's Qt main thread, "
+            "deferring projection refreshes until the end for fast multi-layer rendering."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "commands": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "params": {"type": "object"},
+                        },
+                        "required": ["command"],
+                    },
+                },
+                "refresh_once": {"type": "boolean", "default": True},
+                "continue_on_error": {"type": "boolean", "default": False},
+            },
+            "required": ["commands"],
+        },
+    },
 ]
 
 
@@ -451,10 +593,21 @@ def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     res = send_krita_command(name, args)
     if name == "get_canvas_screenshot" and "image_base64" in res:
         b64 = res.pop("image_base64")
+        mime = res.pop("mime_type", "image/png")
+        out_path = res.get("file_path")
+        if out_path:
+            try:
+                p = Path(out_path)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(base64.b64decode(b64))
+                res["saved_to_disk"] = True
+            except Exception as e:
+                res["saved_to_disk"] = False
+                res["save_error"] = str(e)
         return {
             "content": [
                 {"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)},
-                {"type": "image", "data": b64, "mimeType": "image/png"},
+                {"type": "image", "data": b64, "mimeType": mime},
             ]
         }
     return {
