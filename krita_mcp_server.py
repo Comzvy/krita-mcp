@@ -322,6 +322,17 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "close_document",
+        "description": "Safely close the active document (or all open/deferred documents) without triggering unsaved-changes dialogs or dangling references.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force": {"type": "boolean", "default": True, "description": "Discard unsaved modified state before closing."},
+                "close_all": {"type": "boolean", "default": False, "description": "Close all open and deferred documents."},
+            },
+        },
+    },
+    {
         "name": "create_layer",
         "description": "Create a new layer or mask in the active document and make it active.",
         "inputSchema": {

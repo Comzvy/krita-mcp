@@ -128,7 +128,7 @@ public class McpForegroundService extends Service {
 
         Intent openIntent = new Intent();
         openIntent.setClassName(this, "org.krita.android.MainActivity");
-        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent openPi = PendingIntent.getActivity(this, 0, openIntent, piFlags);
 
         Intent stopIntent = new Intent(this, McpForegroundService.class);

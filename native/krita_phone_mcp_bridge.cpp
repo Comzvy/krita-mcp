@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <map>
 #include <memory>
 #include <signal.h>
@@ -671,6 +672,7 @@ struct QObject {
     QThread *thread() const;
     QString objectName() const;
     void setObjectName(const QString &name);
+    void deleteLater();
     bool inherits(const char *classname) const {
         const QMetaObject *mo = metaObject();
         while (mo) {
@@ -930,10 +932,14 @@ struct QMainWindow : public QWidget {
 
 struct KisMainWindow : public QMainWindow {};
 
+struct KisDocument : public QObject {};
+
 struct KisPart : public QObject {
     static bool exists();
     static KisPart *instance();
     KisMainWindow *currentMainwindow() const;
+    int documentCount() const;
+    int viewCount(KisDocument *doc) const;
 };
 
 struct QJSValue {
@@ -1101,6 +1107,8 @@ struct Document : public QObject {
     bool crop(int x, int y, int w, int h);
     bool flatten();
     bool close();
+    void setModified(bool value);
+    void setOwnsDocument(bool ownsDocument);
     void setBatchmode(bool value);
     bool batchmode() const;
 };
@@ -1227,6 +1235,7 @@ struct McpEvent : public QEvent {
 
 static const QEvent::Type kInitEventType = static_cast<QEvent::Type>(QEvent::User + 100);
 static const QEvent::Type kMcpEventType = static_cast<QEvent::Type>(QEvent::User + 101);
+static const QEvent::Type kDrainQueueEventType = static_cast<QEvent::Type>(QEvent::User + 102);
 static double g_phone_scale = 1.55;
 static std::atomic<bool> g_fgs_active{false};
 static std::atomic<bool> g_ui_ready{false};
@@ -1634,40 +1643,192 @@ static json::Value serialize_node(Node *n, bool include_children = true) {
 }
 
 // ============================================================================
+// Live Document & View ABI Helpers (Zero Use-After-Free on QPointer<KisDocument>)
+// ============================================================================
+struct QtExternalRefCountData {
+    int weakref;
+    int strongref;
+};
+
+struct DocumentPrivateAbi {
+    QtExternalRefCountData *wp_d;
+    KisDocument *wp_value;
+    bool owns_document;
+};
+
+static KisDocument *get_live_kis_document(Document *doc) {
+    if (!doc) return nullptr;
+    auto *priv = *reinterpret_cast<DocumentPrivateAbi *const *>(
+        reinterpret_cast<const char *>(doc) + 0x10);
+    if (!priv || !priv->wp_d) return nullptr;
+    // Qt5 QPointer<QObject> initializes strongref to -1 while alive, and sets it to 0 on QObject destruction.
+    if (__atomic_load_n(&priv->wp_d->strongref, __ATOMIC_ACQUIRE) == 0) return nullptr;
+    return priv->wp_value;
+}
+
+static bool is_document_alive(Document *doc) {
+    return get_live_kis_document(doc) != nullptr;
+}
+
+static bool is_view_valid(View *v) {
+    return v && v->canvas() != nullptr;
+}
+
+// RAII wrapper for Document* returned by resolve_active_doc():
+// deletes temporary Krita::activeDocument() wrappers (ownsDocument==false) via deleteLater()
+// without touching bridge-owned bg_doc_ / pending_view_docs_ wrappers.
+struct ActiveDocGuard {
+    Document *doc = nullptr;
+    bool release_wrapper = false;
+    ActiveDocGuard() = default;
+    ActiveDocGuard(Document *d, bool rel) : doc(d), release_wrapper(rel) {}
+    ActiveDocGuard(const ActiveDocGuard &) = delete;
+    ActiveDocGuard &operator=(const ActiveDocGuard &) = delete;
+    ActiveDocGuard(ActiveDocGuard &&o) noexcept : doc(o.doc), release_wrapper(o.release_wrapper) {
+        o.doc = nullptr;
+        o.release_wrapper = false;
+    }
+    ~ActiveDocGuard() {
+        if (release_wrapper && doc) {
+            doc->deleteLater();
+        }
+    }
+    Document *get() const { return doc; }
+    explicit operator bool() const { return doc != nullptr; }
+};
+
+// ============================================================================
 // KritaPhoneMcpBridge (Main-Thread QObject)
 // ============================================================================
 class KritaPhoneMcpBridge : public QObject {
     int timer_id_ = 0;
+    int attach_timer_id_ = 0;
     bool ui_initialized_ = false;
     bool last_portrait_ = true;
+    bool dispatching_ = false;
+    bool pending_layout_update_ = false;
     QMainWindow *main_win_ = nullptr;
     QToolBar *quick_bar_ = nullptr;
     Document *bg_doc_ = nullptr;
     bool bg_doc_needs_view_ = false;
     std::vector<Document *> pending_view_docs_;
+    std::deque<std::shared_ptr<McpRequest>> deferred_queue_;
 
-    Document *resolve_active_doc(Krita *k) {
-        if (bg_doc_needs_view_ && bg_doc_) return bg_doc_;
-        if (k) {
-            if (Document *d = k->activeDocument()) return d;
+    void prune_dead_docs() {
+        KisPart *kp = (KisPart::exists() && KisPart::instance()) ? KisPart::instance() : nullptr;
+        std::vector<Document *> kept;
+        std::vector<KisDocument *> seen_kis;
+        std::vector<Document *> to_delete;
+        auto mark_delete_once = [&](Document *d) {
+            if (!d) return;
+            if (std::find(to_delete.begin(), to_delete.end(), d) == to_delete.end()) {
+                to_delete.push_back(d);
+            }
+        };
+
+        for (Document *d : pending_view_docs_) {
+            if (!d) continue;
+            KisDocument *kd = get_live_kis_document(d);
+            if (!kd) {
+                mark_delete_once(d);
+                continue;
+            }
+            if (kp && kp->viewCount(kd) > 0) {
+                d->setOwnsDocument(false);
+                mark_delete_once(d);
+                continue;
+            }
+            if (std::find(seen_kis.begin(), seen_kis.end(), kd) != seen_kis.end()) {
+                d->setOwnsDocument(false);
+                mark_delete_once(d);
+                continue;
+            }
+            seen_kis.push_back(kd);
+            kept.push_back(d);
         }
-        return bg_doc_;
+        pending_view_docs_.swap(kept);
+
+        if (bg_doc_) {
+            KisDocument *kd = get_live_kis_document(bg_doc_);
+            if (!kd) {
+                mark_delete_once(bg_doc_);
+                bg_doc_ = nullptr;
+                bg_doc_needs_view_ = false;
+            } else if (kp && kp->viewCount(kd) > 0) {
+                bg_doc_->setOwnsDocument(false);
+                mark_delete_once(bg_doc_);
+                bg_doc_ = nullptr;
+                bg_doc_needs_view_ = false;
+            }
+        }
+        if (!bg_doc_ && !pending_view_docs_.empty()) {
+            bg_doc_ = pending_view_docs_.back();
+            bg_doc_needs_view_ = true;
+        }
+        for (Document *d : to_delete) {
+            d->deleteLater();
+        }
     }
 
-    void attach_pending_views() {
+    ActiveDocGuard resolve_active_doc(Krita *k) {
+        prune_dead_docs();
+        if (bg_doc_needs_view_ && bg_doc_ && is_document_alive(bg_doc_)) {
+            return ActiveDocGuard(bg_doc_, false);
+        }
+        if (k) {
+            if (Document *d = k->activeDocument()) {
+                if (is_document_alive(d)) {
+                    return ActiveDocGuard(d, true);
+                }
+                d->deleteLater();
+            }
+        }
+        if (!pending_view_docs_.empty() && is_document_alive(pending_view_docs_.back())) {
+            bg_doc_ = pending_view_docs_.back();
+            bg_doc_needs_view_ = true;
+            return ActiveDocGuard(bg_doc_, false);
+        }
+        return ActiveDocGuard(nullptr, false);
+    }
+
+    void schedule_idle_maintenance(int delay_ms = 350) {
+        if (attach_timer_id_ != 0) {
+            killTimer(attach_timer_id_);
+            attach_timer_id_ = 0;
+        }
+        attach_timer_id_ = startTimer(delay_ms);
+    }
+
+    void attach_one_pending_view() {
         if (QGuiApplication::applicationState() != Qt::ApplicationActive) return;
+        if (dispatching_ || g_in_flight_requests.load() > 0 || !deferred_queue_.empty()) return;
+        prune_dead_docs();
         if (pending_view_docs_.empty()) return;
         Krita *k = Krita::instance();
-        if (!k || !k->activeWindow()) return;
-        Window *win = k->activeWindow();
-        size_t count = pending_view_docs_.size();
-        for (Document *d : pending_view_docs_) {
-            if (d) win->addView(d);
+        Window *win = k ? k->activeWindow() : nullptr;
+        if (!win) return;
+
+        Document *d = pending_view_docs_.front();
+        pending_view_docs_.erase(pending_view_docs_.begin());
+        if (!d) return;
+
+        KisDocument *kd = get_live_kis_document(d);
+        KisPart *kp = (KisPart::exists() && KisPart::instance()) ? KisPart::instance() : nullptr;
+        if (kd && (!kp || kp->viewCount(kd) == 0)) {
+            d->waitForDone();
+            if (is_document_alive(d)) {
+                win->addView(d);
+                k->setActiveDocument(d);
+                LOGI("Safely attached deferred background view on resume (remaining=%zu)", pending_view_docs_.size());
+            }
         }
-        if (bg_doc_) k->setActiveDocument(bg_doc_);
-        pending_view_docs_.clear();
-        bg_doc_needs_view_ = false;
-        LOGI("Attached %zu deferred background document view(s) on resume", count);
+        if (bg_doc_ == d) {
+            bg_doc_ = nullptr;
+            bg_doc_needs_view_ = false;
+        }
+        d->setOwnsDocument(false);
+        d->deleteLater();
+        prune_dead_docs();
     }
 
     QToolButton *btn_dockers_ = nullptr;
@@ -1683,7 +1844,7 @@ class KritaPhoneMcpBridge : public QObject {
         Krita *k = Krita::instance();
         if (!k || !k->activeWindow()) return;
         View *v = k->activeWindow()->activeView();
-        if (v) {
+        if (is_view_valid(v)) {
             QIcon empty_icon;
             v->showFloatingMessage(QString(msg), empty_icon, 2500, 1);
         }
@@ -1839,8 +2000,10 @@ class KritaPhoneMcpBridge : public QObject {
             return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Krita::instance() is null")}});
         }
 
+        prune_dead_docs();
+
         auto maybe_refresh = [&](Document *d) {
-            if (d && !defer_refresh) d->refreshProjection();
+            if (d && !defer_refresh && is_document_alive(d)) d->refreshProjection();
         };
 
         json::Object result;
@@ -1871,10 +2034,11 @@ class KritaPhoneMcpBridge : public QObject {
                         {"orientation", json::Value(ag.height() >= ag.width() ? "portrait" : "landscape")}
                     };
                 }
-                QList<Document *> docs = k->documents();
-                result["open_documents_count"] = json::Value(docs.size());
-                Document *doc = resolve_active_doc(k);
-                if (doc) {
+                int doc_count = (KisPart::exists() && KisPart::instance()) ? KisPart::instance()->documentCount() : 0;
+                result["open_documents_count"] = json::Value(doc_count);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
+                if (doc && is_document_alive(doc)) {
                     result["active_document"] = json::Object{
                         {"name", json::Value(doc->name().toStd())},
                         {"width", json::Value(doc->width())},
@@ -1884,25 +2048,28 @@ class KritaPhoneMcpBridge : public QObject {
                         {"color_depth", json::Value(doc->colorDepth().toStd())}
                     };
                 }
-                if (k->activeWindow() && k->activeWindow()->activeView()) {
+                if (k->activeWindow()) {
                     View *v = k->activeWindow()->activeView();
-                    json::Object vobj;
-                    vobj["brush_size"] = json::Value(v->brushSize());
-                    vobj["painting_opacity"] = json::Value(v->paintingOpacity());
-                    vobj["painting_flow"] = json::Value(v->paintingFlow());
-                    vobj["eraser_mode"] = json::Value(v->eraserMode());
-                    vobj["blending_mode"] = json::Value(v->currentBlendingMode().toStd());
-                    if (v->currentBrushPreset()) vobj["brush_preset"] = json::Value(v->currentBrushPreset()->name().toStd());
-                    if (v->foregroundColor()) vobj["foreground_color"] = json::Value(v->foregroundColor()->toQString().toStd());
-                    if (v->backgroundColor()) vobj["background_color"] = json::Value(v->backgroundColor()->toQString().toStd());
-                    if (v->canvas()) {
-                        vobj["zoom_level"] = json::Value(v->canvas()->zoomLevel());
-                        vobj["rotation"] = json::Value(v->canvas()->rotation());
+                    if (is_view_valid(v)) {
+                        json::Object vobj;
+                        vobj["brush_size"] = json::Value(v->brushSize());
+                        vobj["painting_opacity"] = json::Value(v->paintingOpacity());
+                        vobj["painting_flow"] = json::Value(v->paintingFlow());
+                        vobj["eraser_mode"] = json::Value(v->eraserMode());
+                        vobj["blending_mode"] = json::Value(v->currentBlendingMode().toStd());
+                        if (v->currentBrushPreset()) vobj["brush_preset"] = json::Value(v->currentBrushPreset()->name().toStd());
+                        if (v->foregroundColor()) vobj["foreground_color"] = json::Value(v->foregroundColor()->toQString().toStd());
+                        if (v->backgroundColor()) vobj["background_color"] = json::Value(v->backgroundColor()->toQString().toStd());
+                        if (v->canvas()) {
+                            vobj["zoom_level"] = json::Value(v->canvas()->zoomLevel());
+                            vobj["rotation"] = json::Value(v->canvas()->rotation());
+                        }
+                        result["active_view"] = json::Value(std::move(vobj));
                     }
-                    result["active_view"] = json::Value(std::move(vobj));
                 }
             } else if (cmd == "get_document_info") {
-                Document *doc = resolve_active_doc(k);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 result["name"] = json::Value(doc->name().toStd());
                 result["file_name"] = json::Value(doc->fileName().toStd());
@@ -1917,7 +2084,8 @@ class KritaPhoneMcpBridge : public QObject {
                 if (doc->activeNode()) result["active_layer"] = json::Value(doc->activeNode()->name().toStd());
                 result["layers"] = serialize_node(doc->rootNode(), true);
             } else if (cmd == "get_layer_info") {
-                Document *doc = resolve_active_doc(k);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 doc->waitForDone();
                 Node *n = resolve_target_node(doc, params);
@@ -1941,44 +2109,80 @@ class KritaPhoneMcpBridge : public QObject {
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("createDocument returned null")}});
                 std::string bg = params.get("background_color").as_string();
                 if (!bg.empty()) doc->setBackgroundColor(parseColor(bg, QColor(Qt::white)));
+                result["name"] = json::Value(doc->name().toStd());
+                result["width"] = json::Value(doc->width());
+                result["height"] = json::Value(doc->height());
                 bool in_fg = (QGuiApplication::applicationState() == Qt::ApplicationActive);
                 if (in_fg && k->activeWindow()) {
                     k->activeWindow()->addView(doc);
                     k->setActiveDocument(doc);
-                    bg_doc_ = doc;
+                    bg_doc_ = nullptr;
                     bg_doc_needs_view_ = false;
+                    maybe_refresh(doc);
+                    doc->setOwnsDocument(false);
+                    doc->deleteLater();
                 } else {
                     bg_doc_ = doc;
                     bg_doc_needs_view_ = true;
                     pending_view_docs_.push_back(doc);
                     result["deferred_view"] = json::Value(true);
+                    maybe_refresh(doc);
                 }
-                maybe_refresh(doc);
-                result["name"] = json::Value(doc->name().toStd());
-                result["width"] = json::Value(doc->width());
-                result["height"] = json::Value(doc->height());
             } else if (cmd == "open_document") {
                 std::string path = params.get("file_path").as_string();
                 if (path.empty()) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Missing file_path")}});
                 Document *doc = k->openDocument(QString(path));
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Failed to open document")}});
+                result["name"] = json::Value(doc->name().toStd());
+                result["width"] = json::Value(doc->width());
+                result["height"] = json::Value(doc->height());
                 bool in_fg = (QGuiApplication::applicationState() == Qt::ApplicationActive);
                 if (in_fg && k->activeWindow()) {
                     k->activeWindow()->addView(doc);
                     k->setActiveDocument(doc);
-                    bg_doc_ = doc;
+                    bg_doc_ = nullptr;
                     bg_doc_needs_view_ = false;
+                    doc->setOwnsDocument(false);
+                    doc->deleteLater();
                 } else {
                     bg_doc_ = doc;
                     bg_doc_needs_view_ = true;
                     pending_view_docs_.push_back(doc);
                     result["deferred_view"] = json::Value(true);
                 }
-                result["name"] = json::Value(doc->name().toStd());
-                result["width"] = json::Value(doc->width());
-                result["height"] = json::Value(doc->height());
+            } else if (cmd == "close_document") {
+                bool force = params.get("force").as_bool(true);
+                bool close_all = params.get("close_all").as_bool(false);
+                auto close_one = [&](Document *d) -> bool {
+                    if (!d || !is_document_alive(d)) return false;
+                    d->waitForDone();
+                    if (!is_document_alive(d)) return false;
+                    if (force) d->setModified(false);
+                    bool ok = d->close();
+                    prune_dead_docs();
+                    return ok;
+                };
+                int closed_count = 0;
+                if (close_all) {
+                    for (int guard_i = 0; guard_i < 64; ++guard_i) {
+                        ActiveDocGuard dg = resolve_active_doc(k);
+                        if (!dg) break;
+                        if (close_one(dg.get())) ++closed_count;
+                        else break;
+                    }
+                    result["closed"] = json::Value(closed_count > 0);
+                } else {
+                    ActiveDocGuard dg = resolve_active_doc(k);
+                    bool ok = dg ? close_one(dg.get()) : false;
+                    if (ok) closed_count = 1;
+                    result["closed"] = json::Value(ok);
+                }
+                int rem = (KisPart::exists() && KisPart::instance()) ? KisPart::instance()->documentCount() : 0;
+                result["closed_count"] = json::Value(closed_count);
+                result["open_documents_count"] = json::Value(rem);
             } else if (cmd == "save_document" || cmd == "export_image") {
-                Document *doc = resolve_active_doc(k);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 std::string path = params.get("file_path").as_string();
                 doc->waitForDone();
@@ -2016,7 +2220,8 @@ class KritaPhoneMcpBridge : public QObject {
                 result["saved"] = json::Value(ok);
                 result["file_path"] = json::Value(path);
             } else if (cmd == "create_layer") {
-                Document *doc = resolve_active_doc(k);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 std::string lname = params.get("name").as_string("Layer");
                 std::string ltype = params.get("type").as_string("paintlayer");
@@ -2049,7 +2254,8 @@ class KritaPhoneMcpBridge : public QObject {
                 doc->refreshProjection();
                 result["layer"] = serialize_node(n, false);
             } else if (cmd == "modify_layer") {
-                Document *doc = resolve_active_doc(k);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 Node *n = resolve_target_node(doc, params);
                 if (!n) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Layer not found")}});
@@ -2082,7 +2288,7 @@ class KritaPhoneMcpBridge : public QObject {
             } else if (cmd == "set_brush_and_colors") {
                 Window *win = k->activeWindow();
                 View *v = win ? win->activeView() : nullptr;
-                if (!v) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active view")}});
+                if (!is_view_valid(v)) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active view")}});
                 if (params.has("foreground_color")) {
                     ManagedColor *mc = ManagedColor::fromQColor(parseColor(params.get("foreground_color").as_string()), v->canvas());
                     if (mc) v->setForeGroundColor(mc);
@@ -2118,7 +2324,8 @@ class KritaPhoneMcpBridge : public QObject {
                 result["opacity"] = json::Value(v->paintingOpacity());
                 result["eraser_mode"] = json::Value(v->eraserMode());
             } else if (cmd == "paint_strokes") {
-                Document *doc = resolve_active_doc(k);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 Node *n = resolve_target_node(doc, params);
                 if (!n) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Layer not found")}});
@@ -2167,7 +2374,8 @@ class KritaPhoneMcpBridge : public QObject {
                 doc->refreshProjection();
                 result["painted_count"] = json::Value(count);
             } else if (cmd == "draw_shapes") {
-                Document *doc = resolve_active_doc(k);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 doc->waitForDone();
                 Node *n = resolve_target_node(doc, params);
@@ -2326,7 +2534,8 @@ class KritaPhoneMcpBridge : public QObject {
                 maybe_refresh(doc);
                 result["drawn_count"] = json::Value(drawn);
             } else if (cmd == "add_vector_svg") {
-                Document *doc = resolve_active_doc(k);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 std::string svg = params.get("svg").as_string();
                 if (svg.empty() || svg.find("<svg") == std::string::npos) {
@@ -2347,7 +2556,8 @@ class KritaPhoneMcpBridge : public QObject {
                 maybe_refresh(doc);
                 result["shapes_added"] = json::Value(shapes.size());
             } else if (cmd == "apply_filter") {
-                Document *doc = resolve_active_doc(k);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 Node *n = resolve_target_node(doc, params);
                 if (!n) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Layer not found")}});
@@ -2369,7 +2579,8 @@ class KritaPhoneMcpBridge : public QObject {
                 doc->refreshProjection();
                 result["applied"] = json::Value(ok);
             } else if (cmd == "manage_selection") {
-                Document *doc = resolve_active_doc(k);
+                ActiveDocGuard doc_guard = resolve_active_doc(k);
+                Document *doc = doc_guard.get();
                 if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                 std::string op = params.get("operation").as_string("select_rect");
                 Selection *sel = doc->selection();
@@ -2454,15 +2665,18 @@ class KritaPhoneMcpBridge : public QObject {
                         }
                     }
                 }
-                if (k->activeWindow() && k->activeWindow()->activeView() && k->activeWindow()->activeView()->canvas()) {
-                    Canvas *c = k->activeWindow()->activeView()->canvas();
-                    if (params.has("zoom_level")) c->setZoomLevel(params.get("zoom_level").as_double(1.0));
-                    if (params.get("reset_zoom").as_bool(false)) c->resetZoom();
-                    if (params.has("rotation")) c->setRotation(params.get("rotation").as_double(0.0));
-                    if (params.has("mirror")) c->setMirror(params.get("mirror").as_bool(false));
-                    if (params.has("wrap_around")) c->setWrapAroundMode(params.get("wrap_around").as_bool(false));
-                    result["zoom_level"] = json::Value(c->zoomLevel());
-                    result["rotation"] = json::Value(c->rotation());
+                if (k->activeWindow()) {
+                    View *v = k->activeWindow()->activeView();
+                    if (is_view_valid(v)) {
+                        Canvas *c = v->canvas();
+                        if (params.has("zoom_level")) c->setZoomLevel(params.get("zoom_level").as_double(1.0));
+                        if (params.get("reset_zoom").as_bool(false)) c->resetZoom();
+                        if (params.has("rotation")) c->setRotation(params.get("rotation").as_double(0.0));
+                        if (params.has("mirror")) c->setMirror(params.get("mirror").as_bool(false));
+                        if (params.has("wrap_around")) c->setWrapAroundMode(params.get("wrap_around").as_bool(false));
+                        result["zoom_level"] = json::Value(c->zoomLevel());
+                        result["rotation"] = json::Value(c->rotation());
+                    }
                 }
                 result["ok"] = json::Value(true);
             } else if (cmd == "get_canvas_screenshot") {
@@ -2480,7 +2694,8 @@ class KritaPhoneMcpBridge : public QObject {
                     img = pm.toImage();
                 } else {
                     if (target == "window") result["fallback_target"] = json::Value("canvas");
-                    Document *doc = resolve_active_doc(k);
+                    ActiveDocGuard doc_guard = resolve_active_doc(k);
+                    Document *doc = doc_guard.get();
                     if (!doc) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("No active document")}});
                     doc->waitForDone();
                     img = doc->projection(0, 0, doc->width(), doc->height());
@@ -2521,7 +2736,8 @@ class KritaPhoneMcpBridge : public QObject {
                             result["completed_count"] = json::Value(ok_count);
                             result["stopped_on_error"] = json::Value(true);
                             if (refresh_once) {
-                                if (Document *doc = resolve_active_doc(k)) doc->refreshProjection();
+                                ActiveDocGuard dg = resolve_active_doc(k);
+                                if (dg) dg.get()->refreshProjection();
                             }
                             return json::dump(json::Object{
                                 {"status", json::Value("error")},
@@ -2532,46 +2748,57 @@ class KritaPhoneMcpBridge : public QObject {
                     }
                 }
                 if (refresh_once) {
-                    if (Document *doc = resolve_active_doc(k)) doc->refreshProjection();
+                    ActiveDocGuard dg = resolve_active_doc(k);
+                    if (dg) dg.get()->refreshProjection();
                 }
                 result["results"] = json::Value(std::move(results_arr));
                 result["completed_count"] = json::Value(ok_count);
             } else if (cmd == "execute_krita_code") {
                 std::string code = params.get("code").as_string();
                 if (code.empty()) return json::dump(json::Object{{"status", json::Value("error")}, {"error", json::Value("Missing code")}});
-                QJSEngine eng;
-                QJSValue glob = eng.globalObject();
-                QQmlEngine::setObjectOwnership(k, QQmlEngine::CppOwnership);
-                glob.setProperty(QString("Krita"), eng.newQObject(k));
-                if (Document *doc = resolve_active_doc(k)) {
-                    QQmlEngine::setObjectOwnership(doc, QQmlEngine::CppOwnership);
-                    glob.setProperty(QString("activeDocument"), eng.newQObject(doc));
-                    if (Node *an = doc->activeNode()) {
-                        QQmlEngine::setObjectOwnership(an, QQmlEngine::CppOwnership);
-                        glob.setProperty(QString("activeNode"), eng.newQObject(an));
-                    }
-                }
-                if (Window *win = k->activeWindow()) {
-                    QQmlEngine::setObjectOwnership(win, QQmlEngine::CppOwnership);
-                    glob.setProperty(QString("activeWindow"), eng.newQObject(win));
-                    if (View *v = win->activeView()) {
-                        QQmlEngine::setObjectOwnership(v, QQmlEngine::CppOwnership);
-                        glob.setProperty(QString("activeView"), eng.newQObject(v));
-                        if (Canvas *c = v->canvas()) {
-                            QQmlEngine::setObjectOwnership(c, QQmlEngine::CppOwnership);
-                            glob.setProperty(QString("activeCanvas"), eng.newQObject(c));
+                std::string js_out;
+                bool js_err = false;
+                {
+                    ActiveDocGuard doc_guard = resolve_active_doc(k);
+                    QJSEngine eng;
+                    QJSValue glob = eng.globalObject();
+                    QQmlEngine::setObjectOwnership(k, QQmlEngine::CppOwnership);
+                    glob.setProperty(QString("Krita"), eng.newQObject(k));
+                    if (Document *doc = doc_guard.get()) {
+                        QQmlEngine::setObjectOwnership(doc, QQmlEngine::CppOwnership);
+                        glob.setProperty(QString("activeDocument"), eng.newQObject(doc));
+                        if (Node *an = doc->activeNode()) {
+                            QQmlEngine::setObjectOwnership(an, QQmlEngine::CppOwnership);
+                            glob.setProperty(QString("activeNode"), eng.newQObject(an));
                         }
                     }
+                    if (Window *win = k->activeWindow()) {
+                        QQmlEngine::setObjectOwnership(win, QQmlEngine::CppOwnership);
+                        glob.setProperty(QString("activeWindow"), eng.newQObject(win));
+                        View *v = win->activeView();
+                        if (is_view_valid(v)) {
+                            QQmlEngine::setObjectOwnership(v, QQmlEngine::CppOwnership);
+                            glob.setProperty(QString("activeView"), eng.newQObject(v));
+                            if (Canvas *c = v->canvas()) {
+                                QQmlEngine::setObjectOwnership(c, QQmlEngine::CppOwnership);
+                                glob.setProperty(QString("activeCanvas"), eng.newQObject(c));
+                            }
+                        }
+                    }
+                    QJSValue res = eng.evaluate(QString(code));
+                    js_err = res.isError();
+                    js_out = res.toString().toStd();
                 }
-                QJSValue res = eng.evaluate(QString(code));
-                if (res.isError()) {
+                prune_dead_docs();
+                if (js_err) {
                     return json::dump(json::Object{
                         {"status", json::Value("error")},
-                        {"error", json::Value(res.toString().toStd())}
+                        {"error", json::Value(js_out)}
                     });
                 }
-                if (Document *doc = resolve_active_doc(k)) doc->refreshProjection();
-                result["result"] = json::Value(res.toString().toStd());
+                ActiveDocGuard post_doc = resolve_active_doc(k);
+                if (post_doc) post_doc.get()->refreshProjection();
+                result["result"] = json::Value(js_out);
             } else {
                 return json::dump(json::Object{
                     {"status", json::Value("error")},
@@ -2635,45 +2862,104 @@ public:
             }
         } else if (et == QEvent::ApplicationStateChange) {
             if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
-                attach_pending_views();
+                if (!pending_view_docs_.empty()) {
+                    schedule_idle_maintenance(350);
+                }
+            } else {
+                if (attach_timer_id_ != 0 && !pending_layout_update_) {
+                    killTimer(attach_timer_id_);
+                    attach_timer_id_ = 0;
+                }
             }
         } else if (et == QEvent::Resize && watched == main_win_) {
             QRect fg = main_win_->frameGeometry();
             bool portrait = fg.height() >= fg.width();
             if (portrait != last_portrait_) {
-                apply_smartphone_layout(main_win_);
+                if (dispatching_) {
+                    pending_layout_update_ = true;
+                    if (attach_timer_id_ == 0) attach_timer_id_ = startTimer(250);
+                } else {
+                    apply_smartphone_layout(main_win_);
+                }
             }
         }
         return false;
     }
 
     void timerEvent(QTimerEvent *e) override {
-        if (e && e->timerId() == timer_id_) {
+        if (!e) return;
+        if (e->timerId() == timer_id_) {
             try_init_ui();
+        } else if (e->timerId() == attach_timer_id_) {
+            if (dispatching_ || g_in_flight_requests.load() > 0 || !deferred_queue_.empty()) {
+                return;
+            }
+            if (pending_layout_update_ && main_win_) {
+                pending_layout_update_ = false;
+                QRect fg = main_win_->frameGeometry();
+                bool portrait = fg.height() >= fg.width();
+                if (portrait != last_portrait_) {
+                    apply_smartphone_layout(main_win_);
+                }
+            }
+            if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
+                attach_one_pending_view();
+                if (pending_view_docs_.empty() && !pending_layout_update_) {
+                    killTimer(attach_timer_id_);
+                    attach_timer_id_ = 0;
+                }
+            } else if (!pending_layout_update_) {
+                killTimer(attach_timer_id_);
+                attach_timer_id_ = 0;
+            }
+        }
+    }
+
+    void process_request(const std::shared_ptr<McpRequest> &req) {
+        if (!req || req->cancelled.load()) return;
+
+        dispatching_ = true;
+        g_in_flight_requests.fetch_add(1);
+        g_total_requests.fetch_add(1);
+        touch_android_wakelock(600000);
+        std::string resp = dispatch_command(req->req_json);
+        prune_dead_docs();
+        g_in_flight_requests.fetch_sub(1);
+        dispatching_ = false;
+
+        pthread_mutex_lock(&req->mu);
+        req->resp_json = std::move(resp);
+        req->done = true;
+        pthread_cond_signal(&req->cv);
+        pthread_mutex_unlock(&req->mu);
+
+        if (!deferred_queue_.empty()) {
+            QCoreApplication::postEvent(this, new QEvent(kDrainQueueEventType));
+        }
+        if ((!pending_view_docs_.empty() && QGuiApplication::applicationState() == Qt::ApplicationActive) || pending_layout_update_) {
+            if (attach_timer_id_ == 0) attach_timer_id_ = startTimer(250);
         }
     }
 
     void customEvent(QEvent *e) override {
         if (!e) return;
-        if (static_cast<int>(e->t) == static_cast<int>(kInitEventType)) {
+        int et = static_cast<int>(e->t);
+        if (et == static_cast<int>(kInitEventType)) {
             start_polling();
-        } else if (static_cast<int>(e->t) == static_cast<int>(kMcpEventType)) {
+        } else if (et == static_cast<int>(kMcpEventType)) {
             McpEvent *me = static_cast<McpEvent *>(e);
-            std::shared_ptr<McpRequest> req = me->req;
-            if (!req) return;
-            if (req->cancelled.load()) return;
-
-            g_in_flight_requests.fetch_add(1);
-            g_total_requests.fetch_add(1);
-            touch_android_wakelock(600000);
-            std::string resp = dispatch_command(req->req_json);
-            g_in_flight_requests.fetch_sub(1);
-
-            pthread_mutex_lock(&req->mu);
-            req->resp_json = std::move(resp);
-            req->done = true;
-            pthread_cond_signal(&req->cv);
-            pthread_mutex_unlock(&req->mu);
+            if (!me->req) return;
+            if (dispatching_) {
+                deferred_queue_.push_back(me->req);
+                return;
+            }
+            process_request(me->req);
+        } else if (et == static_cast<int>(kDrainQueueEventType)) {
+            if (!dispatching_ && !deferred_queue_.empty()) {
+                std::shared_ptr<McpRequest> req = std::move(deferred_queue_.front());
+                deferred_queue_.pop_front();
+                process_request(req);
+            }
         }
     }
 };

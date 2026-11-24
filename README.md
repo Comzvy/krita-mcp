@@ -30,21 +30,22 @@ Download the signed, ready-to-install APK from GitHub Releases:
    - Adds a touch-friendly **Smartphone Quick-Bar**: `Dockers`, `Canvas`, `PhoneFit`, `Undo`, `Redo`, `FitZoom`, `Save`, and `MCP:9876` (with live Foreground Service indicator).
 4. **Background Foreground Service (`classes2.dex`)**
    - `org.krita.android.McpForegroundService` (`specialUse`) keeps a persistent *"Krita MCP Active"* notification and a demand-driven timed `PARTIAL_WAKE_LOCK` so Android does not freeze Krita while minimized.
-   - Defers `Window::addView()` when documents are created/opened in the background and attaches views automatically on resume, preventing `SurfaceView` deadlocks.
+   - Defers `Window::addView()` when documents are created/opened in the background and attaches views safely one at a time on a post-resume timer (`350ms` after `ApplicationActive`, outside `eventFilter`) once Android's `SurfaceView` is ready and no MCP command is in flight.
+   - Validates `QPointer<KisDocument>` strongref counts before every document access, serializes `McpEvent` dispatch to prevent nested-event-loop re-entrancy, and provides an idempotent `close_document` tool.
    - `save_document` enables `batchmode(true)` and saves raster formats (`.png`, `.jpg`, `.webp`, `.bmp`) directly from `doc->projection()` without blocking GUI dialogs.
 
 ---
 
-## Krita MCP Architecture (19 Tools)
+## Krita MCP Architecture (20 Tools)
 
-- **Embedded Native Bridge (`native/krita_phone_mcp_bridge.cpp` → `libdummytrivialinterface_arm64-v8a.so`)**: Runs inside `org.krita`, listens on `127.0.0.1:9876` with heap-refcounted `std::shared_ptr<McpRequest>` synchronization, lock-free `<1ms` TCP `ping`, `batch_commands`, SVG Bezier `path` & `blend_mode` support in `draw_shapes`, and `libkritalibkis` / `QJSEngine` integration.
+- **Embedded Native Bridge (`native/krita_phone_mcp_bridge.cpp` → `libdummytrivialinterface_arm64-v8a.so`)**: Runs inside `org.krita`, listens on `127.0.0.1:9876` with heap-refcounted `std::shared_ptr<McpRequest>` synchronization, serialized non-reentrant Qt dispatch, live `QPointer` document lifecycle validation, lock-free `<1ms` TCP `ping`, `batch_commands`, SVG Bezier `path` & `blend_mode` support in `draw_shapes`, and `libkritalibkis` / `QJSEngine` integration.
 - **MCP Server (`krita_mcp_server.py`)**: Stdio JSON-RPC 2.0 server (plus `--cli` mode) with a persistent keep-alive TCP client, adaptive per-tool timeouts (`20s`–`120s`), and optional auto-launch via Shizuku (`rish`) when Krita is closed. Once Krita is open, all MCP tools run without Shizuku.
 
 ### Available Tools
 | Category | Tools |
 | :--- | :--- |
 | **Status & Inspection** | `get_krita_info`, `get_document_info`, `get_layer_info`, `get_canvas_screenshot`, `list_resources` |
-| **Document & Layers** | `create_document`, `open_document`, `save_document`, `create_layer`, `modify_layer` |
+| **Document & Layers** | `create_document`, `open_document`, `save_document`, `close_document`, `create_layer`, `modify_layer` |
 | **Drawing & Vectors** | `set_brush_and_colors`, `paint_strokes`, `draw_shapes` (fills, gradients, rects, ellipses, lines, polygons, SVG `path`, `blend_mode`, wrapped aligned `text`), `add_vector_svg` |
 | **Filters & Selection** | `apply_filter`, `manage_selection` |
 | **UI, Batch & Scripting** | `control_ui_and_view`, `batch_commands`, `execute_krita_code` |
@@ -79,7 +80,7 @@ Download the signed, ready-to-install APK from GitHub Releases:
 - `scripts/build_apk.py`: Repackages, `zipalign`s, and signs the APK (`classes2.dex`, `AndroidManifest.xml`, `libdummytrivialinterface_arm64-v8a.so`).
 - `scripts/build_all.py`: One-command build pipeline (manifest + `classes2.dex` + native C++ + 0-unresolved-symbol check + APK signing).
 - `scripts/draw_jojo_vs_dio.py`: Demo script rendering the JoJo vs DIO manga confrontation via Krita MCP.
-- `krita_mcp_server.py`: JSON-RPC 2.0 MCP server (`stdio` + `--cli`) exposing 19 tools to Antigravity.
+- `krita_mcp_server.py`: JSON-RPC 2.0 MCP server (`stdio` + `--cli`) exposing 20 tools to Antigravity.
 
 ## Rebuild From Source
 
