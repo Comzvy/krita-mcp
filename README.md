@@ -1,35 +1,88 @@
 # Krita Smartphone Mod & Krita MCP for Antigravity
 
-Modifikasi `krita-arm64-v8a-5.3.1.1-release-signed.apk` agar nyaman digunakan di layar smartphone dan dilengkapi **Krita MCP Server** yang terhubung langsung ke Antigravity (mirip arsitektur Blender MCP).
+A modified build of **Krita 5.3.1.1 (`arm64-v8a`)** tailored for smartphone screens, paired with an embedded **Krita MCP Server** (Blender-MCP architecture) for **Antigravity**.
 
-## Fitur Modifikasi Smartphone
-1. **Manifest Smartphone Support (`AndroidManifest.xml`)**:
-   - Mengaktifkan `android:smallScreens="true"` dan `android:normalScreens="true"`.
-   - Mengaktifkan `android:name="android.app.background_running" android:value="true"` dan `QT_BLOCK_EVENT_LOOPS_WHEN_SUSPENDED=0` agar event loop Krita tetap hidup saat Antigravity mengirim perintah MCP di latar belakang.
-   - Menambahkan **Android Foreground Service (`org.krita.android.McpForegroundService`, `specialUse`)** di `classes2.dex` yang otomatis aktif dengan notifikasi *"Krita MCP Active"* sehingga Android tidak membekukan proses Krita di background (berjalan penuh tanpa Shizuku setelah Krita dibuka).
-   - `save_document` mengaktifkan `batchmode(true)` dan menyimpan gambar raster (`.png`, `.jpg`, `.webp`) langsung dari proyeksi kanvas tanpa dialog UI yang dapat memblokir background.
-2. **Fractional HiDPI Scaling (`PassThrough`, default `1.55x`)**:
-   - Mengatasi pembulatan `QT_SCALE_FACTOR` Qt5 di Android yang memaksa skala `3x` pada layar 1080x2400 (`360x800` logical px). Dengan `1.55x`, ruang kerja menjadi `~696x1548` (portrait) / `~1548x696` (landscape).
-   - Dapat diubah lewat `control_ui_and_view` (`phone_scale`) atau `/sdcard/Android/data/org.krita/files/krita_phone_scale.txt`.
-3. **Responsive Smartphone UI & Dialog Clamping**:
-   - Semua `QDialog` otomatis di-clamp agar tidak pernah terpotong di luar layar smartphone.
-   - Docker otomatis di-tabify ke bawah (Portrait) atau ke kanan (Landscape) dengan ikon toolbar ringkas (`18x18`).
-   - **Smartphone Quick-Bar** di atas layar: `Dockers`, `Canvas`, `PhoneFit`, `Undo`, `Redo`, `FitZoom`, `MCP:9876`.
+## Download Prebuilt APK
 
-## Arsitektur Krita MCP
-- **Native Bridge (`native/krita_phone_mcp_bridge.cpp` -> `libdummytrivialinterface_arm64-v8a.so`)**: Berjalan di dalam proses Krita, membuka TCP server di `127.0.0.1:9876` dengan `std::shared_ptr<McpRequest>` (bebas *use-after-free*), `ping` lock-free `<1ms`, `batch_commands`, dukungan `path` Bezier & `blend_mode` di `draw_shapes`, serta tombol **Save** + indikator FGS di Smartphone Quick-Bar.
-- **MCP Server (`krita_mcp_server.py` / `krita-mcp`)**: Server MCP JSON-RPC 2.0 (`stdio`, 19 tool) dengan koneksi TCP *keep-alive*, timeout adaptif per tool (20s–120s), dan auto-launch opsional via `rish`.
+Download the signed, ready-to-install APK from GitHub Releases:
 
-## Struktur Proyek
-- `android/org/krita/android/McpForegroundService.java`: Foreground Service (`specialUse`) + timed `PARTIAL_WAKE_LOCK` untuk menjaga koneksi MCP tetap hidup di background.
-- `native/krita_phone_mcp_bridge.cpp`: Native C++ bridge (`libdummytrivialinterface_arm64-v8a.so`) untuk scaling smartphone, Quick-Bar, dialog clamping, dan TCP MCP server (`127.0.0.1:9876`).
-- `scripts/patch_manifest.py`: Patcher binary `AndroidManifest.xml` (`smallScreens`, `normalScreens`, `background_running`, izin & service FGS + `WAKE_LOCK`).
-- `scripts/build_apk.py`: Repackage, `zipalign`, dan sign APK (`classes2.dex`, `AndroidManifest.xml`, `libdummytrivialinterface_arm64-v8a.so`).
-- `scripts/build_all.py`: Build pipeline satu perintah (manifest + `classes2.dex` + native C++ + verifikasi simbol + sign APK).
-- `scripts/draw_jojo_vs_dio.py`: Contoh script demo menggambar adegan manga JoJo vs DIO via Krita MCP.
-- `krita_mcp_server.py`: Server MCP JSON-RPC 2.0 (`stdio` + `--cli`) dengan 19 tool untuk Antigravity.
+- **Release:** [`v5.3.1.1-smartphone-mcp`](https://github.com/Comzvy/krita-mcp/releases/tag/v5.3.1.1-smartphone-mcp)
+- **File:** `krita-arm64-v8a-5.3.1.1-smartphone-mcp-signed.apk` (`159.1 MB`)
+- **SHA-256:** `d65a4939f79f74ae9f68f82b83832a1f3a92d5d635f71a874030b124e30643f8`
 
-## Cara Build Ulang
+> [!NOTE]
+> The APK is distributed via GitHub Releases because it exceeds GitHub's 100 MB per-file Git object limit.
+
+---
+
+## Smartphone UI & Background Features
+
+1. **Smartphone Screen & Background Manifest (`scripts/patch_manifest.py`)**
+   - Enables `android:smallScreens="true"` and `android:normalScreens="true"`.
+   - Enables `android:name="android.app.background_running" android:value="true"` and sets `QT_BLOCK_EVENT_LOOPS_WHEN_SUSPENDED=0` so Krita's Qt event loop stays alive when Antigravity sends MCP commands in the background.
+   - Declares `FOREGROUND_SERVICE_SPECIAL_USE`, `POST_NOTIFICATIONS`, `WAKE_LOCK`, and `org.krita.android.McpForegroundService`.
+2. **Fractional HiDPI Scaling (`PassThrough`, default `1.55x`)**
+   - Prevents Qt5 on Android from rounding `2.625x` (`420dpi`) up to `3.0x` on `1080x2400` phones (`360x800` logical px). With `1.55x`, the workspace expands to `~697x1470` (portrait) / `~1470x697` (landscape).
+   - Configurable at runtime via `control_ui_and_view` (`phone_scale`) or `/sdcard/Android/data/org.krita/files/krita_phone_scale.txt`.
+3. **Responsive Smartphone UI & Quick-Bar**
+   - Automatically clamps `QDialog` windows inside the available screen bounds.
+   - Tabifies dockers cleanly to the Bottom (portrait) or Right (landscape) with compact `18x18` toolbar icons.
+   - Adds a touch-friendly **Smartphone Quick-Bar**: `Dockers`, `Canvas`, `PhoneFit`, `Undo`, `Redo`, `FitZoom`, `Save`, and `MCP:9876` (with live Foreground Service indicator).
+4. **Background Foreground Service (`classes2.dex`)**
+   - `org.krita.android.McpForegroundService` (`specialUse`) keeps a persistent *"Krita MCP Active"* notification and a demand-driven timed `PARTIAL_WAKE_LOCK` so Android does not freeze Krita while minimized.
+   - Defers `Window::addView()` when documents are created/opened in the background and attaches views automatically on resume, preventing `SurfaceView` deadlocks.
+   - `save_document` enables `batchmode(true)` and saves raster formats (`.png`, `.jpg`, `.webp`, `.bmp`) directly from `doc->projection()` without blocking GUI dialogs.
+
+---
+
+## Krita MCP Architecture (19 Tools)
+
+- **Embedded Native Bridge (`native/krita_phone_mcp_bridge.cpp` → `libdummytrivialinterface_arm64-v8a.so`)**: Runs inside `org.krita`, listens on `127.0.0.1:9876` with heap-refcounted `std::shared_ptr<McpRequest>` synchronization, lock-free `<1ms` TCP `ping`, `batch_commands`, SVG Bezier `path` & `blend_mode` support in `draw_shapes`, and `libkritalibkis` / `QJSEngine` integration.
+- **MCP Server (`krita_mcp_server.py`)**: Stdio JSON-RPC 2.0 server (plus `--cli` mode) with a persistent keep-alive TCP client, adaptive per-tool timeouts (`20s`–`120s`), and optional auto-launch via Shizuku (`rish`) when Krita is closed. Once Krita is open, all MCP tools run without Shizuku.
+
+### Available Tools
+| Category | Tools |
+| :--- | :--- |
+| **Status & Inspection** | `get_krita_info`, `get_document_info`, `get_layer_info`, `get_canvas_screenshot`, `list_resources` |
+| **Document & Layers** | `create_document`, `open_document`, `save_document`, `create_layer`, `modify_layer` |
+| **Drawing & Vectors** | `set_brush_and_colors`, `paint_strokes`, `draw_shapes` (fills, gradients, rects, ellipses, lines, polygons, SVG `path`, `blend_mode`, wrapped aligned `text`), `add_vector_svg` |
+| **Filters & Selection** | `apply_filter`, `manage_selection` |
+| **UI, Batch & Scripting** | `control_ui_and_view`, `batch_commands`, `execute_krita_code` |
+
+### Antigravity Configuration (`~/.gemini/config/mcp_config.json`)
+```json
+{
+  "mcpServers": {
+    "krita": {
+      "command": "python3",
+      "args": ["/storage/emulated/0/Documents/Mod/krita-mcp/krita_mcp_server.py"]
+    }
+  }
+}
+```
+
+---
+
+## Sample Artwork Generated via Krita MCP
+
+| JoJo vs DIO Manga Scene (`scripts/draw_jojo_vs_dio.py`) | Stickman Demo |
+| :---: | :---: |
+| ![JoJo vs DIO](jojo_vs_dio_manga.png) | ![Stickman Demo](stickman_demo.png) |
+
+---
+
+## Project Layout
+
+- `android/org/krita/android/McpForegroundService.java`: `specialUse` Foreground Service + timed `PARTIAL_WAKE_LOCK` for background reliability.
+- `native/krita_phone_mcp_bridge.cpp`: Native C++ bridge (`libdummytrivialinterface_arm64-v8a.so`) for smartphone scaling, Quick-Bar, dialog clamping, and the `127.0.0.1:9876` MCP TCP server.
+- `scripts/patch_manifest.py`: Binary `AndroidManifest.xml` patcher (`smallScreens`, `normalScreens`, `background_running`, FGS + `WAKE_LOCK` permissions/service).
+- `scripts/build_apk.py`: Repackages, `zipalign`s, and signs the APK (`classes2.dex`, `AndroidManifest.xml`, `libdummytrivialinterface_arm64-v8a.so`).
+- `scripts/build_all.py`: One-command build pipeline (manifest + `classes2.dex` + native C++ + 0-unresolved-symbol check + APK signing).
+- `scripts/draw_jojo_vs_dio.py`: Demo script rendering the JoJo vs DIO manga confrontation via Krita MCP.
+- `krita_mcp_server.py`: JSON-RPC 2.0 MCP server (`stdio` + `--cli`) exposing 19 tools to Antigravity.
+
+## Rebuild From Source
+
 ```bash
 python3 scripts/build_all.py
 ```
