@@ -88,14 +88,17 @@ def parse_and_patch_manifest(src_path: Path, dst_path: Path) -> None:
     uses_perm_idx = ensure_str("uses-permission")
     service_idx = ensure_str("service")
     name_attr_idx = ensure_str("name")
+    perm_attr_idx = ensure_str("permission")
     exported_attr_idx = ensure_str("exported")
     value_attr_idx = ensure_str("value")
     fgs_type_attr_idx = ensure_str("foregroundServiceType")
 
-    # New strings for Foreground Service
+    # New strings for Foreground Service & Battery Optimization Exemption
     perm_fgs_special_idx = ensure_str("android.permission.FOREGROUND_SERVICE_SPECIAL_USE")
     perm_post_notif_idx = ensure_str("android.permission.POST_NOTIFICATIONS")
     perm_wake_lock_idx = ensure_str("android.permission.WAKE_LOCK")
+    perm_ignore_batt_idx = ensure_str("android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS")
+    perm_dump_idx = ensure_str("android.permission.DUMP")
     mcp_service_name_idx = ensure_str("org.krita.android.McpForegroundService")
     property_idx = ensure_str("property")
     prop_subtype_name_idx = ensure_str("android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE")
@@ -189,14 +192,17 @@ def parse_and_patch_manifest(src_path: Path, dst_path: Path) -> None:
             + _make_end_element(uses_perm_idx)
             + _make_start_element(uses_perm_idx, [(android_ns_idx, name_attr_idx, perm_wake_lock_idx, 3, perm_wake_lock_idx)])
             + _make_end_element(uses_perm_idx)
+            + _make_start_element(uses_perm_idx, [(android_ns_idx, name_attr_idx, perm_ignore_batt_idx, 3, perm_ignore_batt_idx)])
+            + _make_end_element(uses_perm_idx)
         )
-        # Attribute order inside <service> matches Krita's DocumentSaverService (name, exported, foregroundServiceType)
+        # Attribute order inside <service> sorted by Android resource ID (name 0x01010003, permission 0x01010006, exported 0x01010010, foregroundServiceType 0x01010599)
         service_chunks = (
             _make_start_element(
                 service_idx,
                 [
                     (android_ns_idx, name_attr_idx, mcp_service_name_idx, 3, mcp_service_name_idx),
-                    (android_ns_idx, exported_attr_idx, NO_STR, 0x12, 0),
+                    (android_ns_idx, perm_attr_idx, perm_dump_idx, 3, perm_dump_idx),
+                    (android_ns_idx, exported_attr_idx, NO_STR, 0x12, 0xFFFFFFFF),
                     (android_ns_idx, fgs_type_attr_idx, NO_STR, 0x11, 0x40000000),
                 ],
             )
@@ -213,8 +219,8 @@ def parse_and_patch_manifest(src_path: Path, dst_path: Path) -> None:
         # Insert back-to-front so earlier offsets remain valid
         data[insert_service_pos:insert_service_pos] = service_chunks
         data[insert_perm_pos:insert_perm_pos] = perm_chunks
-        patches_applied.append("uses-permission: FOREGROUND_SERVICE_SPECIAL_USE + POST_NOTIFICATIONS + WAKE_LOCK")
-        patches_applied.append("service: org.krita.android.McpForegroundService (foregroundServiceType=0x40000000)")
+        patches_applied.append("uses-permission: FOREGROUND_SERVICE_SPECIAL_USE + POST_NOTIFICATIONS + WAKE_LOCK + REQUEST_IGNORE_BATTERY_OPTIMIZATIONS")
+        patches_applied.append("service: org.krita.android.McpForegroundService (exported=true, permission=DUMP, foregroundServiceType=0x40000000)")
 
     # 4. Rebuild string pool & update root file size
     new_sp = _build_string_pool(strs)

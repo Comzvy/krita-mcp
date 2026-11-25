@@ -1,17 +1,41 @@
 package org.krita.android;
 
+import android.app.Activity;
+import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.graphics.PixelFormat;
+import android.media.Image;
+import android.media.ImageReader;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewGroup;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 public class McpForegroundService extends Service {
     private static final String TAG = "KritaPhoneMCP";
@@ -23,26 +47,63 @@ public class McpForegroundService extends Service {
     public static final String EXTRA_PORT = "port";
 
     private static volatile boolean sRunning = false;
+    private static volatile long sLastUnlockMs = 0L;
     private static PowerManager.WakeLock sWakeLock = null;
+    private static final Map<Integer, ImageReader> sHeadlessReaders = new HashMap<Integer, ImageReader>();
+    private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
+
+    private BroadcastReceiver mUnlockReceiver = null;
+    private final Handler mMainHandler = sMainHandler;
 
     public static boolean isRunning() {
         return sRunning;
     }
 
-    public static synchronized void touchWakeLock(Context ctx, long durationMs) {
-        if (ctx == null || durationMs <= 0) return;
-        try {
-            if (sWakeLock == null) {
-                Context appCtx = ctx.getApplicationContext();
-                if (appCtx == null) appCtx = ctx;
-                PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
-                if (pm != null) {
-                    sWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "org.krita:KritaMcpBridge");
-                    sWakeLock.setReferenceCounted(false);
-                }
+    public static long getLastUnlockMs() {
+        return sLastUnlockMs;
+    }
+
+    public static synchronized boolean isWakeLockHeld() {
+        return sWakeLock != null && sWakeLock.isHeld();
+    }
+
+    private static PowerManager.WakeLock getOrCreateWakeLock(Context ctx) {
+        if (sWakeLock == null && ctx != null) {
+            Context appCtx = ctx.getApplicationContext();
+            if (appCtx == null) appCtx = ctx;
+            PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) {
+                sWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "org.krita:KritaMcpBridge");
+                sWakeLock.setReferenceCounted(false);
             }
-            if (sWakeLock != null) {
-                sWakeLock.acquire(durationMs);
+        }
+        return sWakeLock;
+    }
+
+    public static synchronized void acquirePersistentWakeLock(Context ctx) {
+        if (ctx == null) return;
+        try {
+            PowerManager.WakeLock wl = getOrCreateWakeLock(ctx);
+            if (wl != null && !wl.isHeld()) {
+                wl.acquire();
+                Log.i(TAG, "Acquired continuous PARTIAL_WAKE_LOCK for lockscreen/background MCP");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "acquirePersistentWakeLock failed: " + t.getMessage());
+        }
+    }
+
+    public static synchronized void touchWakeLock(Context ctx, long durationMs) {
+        if (ctx == null) return;
+        if (sRunning) {
+            acquirePersistentWakeLock(ctx);
+            return;
+        }
+        if (durationMs <= 0) return;
+        try {
+            PowerManager.WakeLock wl = getOrCreateWakeLock(ctx);
+            if (wl != null) {
+                wl.acquire(durationMs);
             }
         } catch (Throwable t) {
             Log.w(TAG, "touchWakeLock failed: " + t.getMessage());
@@ -59,8 +120,253 @@ public class McpForegroundService extends Service {
         }
     }
 
+    public static boolean isScreenInteractive(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            if (appCtx == null) appCtx = ctx;
+            PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return true;
+            if (Build.VERSION.SDK_INT >= 20) {
+                return pm.isInteractive();
+            }
+            return pm.isScreenOn();
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    public static boolean isDeviceLocked(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            if (appCtx == null) appCtx = ctx;
+            KeyguardManager km = (KeyguardManager) appCtx.getSystemService(Context.KEYGUARD_SERVICE);
+            if (km == null) return false;
+            return km.isKeyguardLocked();
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    public static boolean isScreenReadyForView(Context ctx) {
+        return isScreenInteractive(ctx) && !isDeviceLocked(ctx);
+    }
+
+    public static boolean isBatteryOptimizationIgnored(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < 23) return true;
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            if (appCtx == null) appCtx = ctx;
+            PowerManager pm = (PowerManager) appCtx.getSystemService(Context.POWER_SERVICE);
+            return pm == null || pm.isIgnoringBatteryOptimizations(appCtx.getPackageName());
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    public static boolean requestIgnoreBatteryOptimizations(Context ctx) {
+        if (ctx == null || Build.VERSION.SDK_INT < 23) return true;
+        if (isBatteryOptimizationIgnored(ctx)) return true;
+        try {
+            Context appCtx = ctx.getApplicationContext();
+            if (appCtx == null) appCtx = ctx;
+            Intent intent = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            intent.setData(Uri.parse("package:" + appCtx.getPackageName()));
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            appCtx.startActivity(intent);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "requestIgnoreBatteryOptimizations failed: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private static View findQtLayout(View root) {
+        if (root == null) return null;
+        if ("org.qtproject.qt5.android.QtLayout".equals(root.getClass().getName())) {
+            return root;
+        }
+        if (root instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) root;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View found = findQtLayout(vg.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private static void supplyHeadlessSurfacesLocked(Activity act, Class<?> qtNativeCls) {
+        if (act == null || isScreenReadyForView(act)) return;
+        try {
+            Object delegate = qtNativeCls.getMethod("activityDelegate").invoke(null);
+            if (delegate == null) return;
+            Field sf = delegate.getClass().getDeclaredField("m_surfaces");
+            sf.setAccessible(true);
+            Map<?, ?> surfaces = (Map<?, ?>) sf.get(delegate);
+            if (surfaces == null || surfaces.isEmpty()) return;
+
+            Method setSurface = qtNativeCls.getDeclaredMethod(
+                "setSurface", int.class, Object.class, int.class, int.class
+            );
+            setSurface.setAccessible(true);
+            DisplayMetrics dm = act.getResources().getDisplayMetrics();
+
+            synchronized (sHeadlessReaders) {
+                for (Map.Entry<?, ?> e : surfaces.entrySet()) {
+                    if (!(e.getKey() instanceof Integer) || !(e.getValue() instanceof SurfaceView)) {
+                        continue;
+                    }
+                    int id = ((Integer) e.getKey()).intValue();
+                    SurfaceView sv = (SurfaceView) e.getValue();
+                    SurfaceHolder holder = sv.getHolder();
+                    Surface realSurf = (holder != null) ? holder.getSurface() : null;
+                    boolean realValid = (realSurf != null && realSurf.isValid());
+                    if (realValid || sHeadlessReaders.containsKey(id)) {
+                        continue;
+                    }
+
+                    int w = sv.getWidth() > 0 ? sv.getWidth() : dm.widthPixels;
+                    int h = sv.getHeight() > 0 ? sv.getHeight() : dm.heightPixels;
+                    if (w < 64) w = 64;
+                    if (w > 2048) w = 2048;
+                    if (h < 64) h = 64;
+                    if (h > 2048) h = 2048;
+
+                    ImageReader reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
+                    reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+                        @Override
+                        public void onImageAvailable(ImageReader r) {
+                            Image img = null;
+                            try {
+                                img = r.acquireLatestImage();
+                            } catch (Throwable ignored) {
+                            } finally {
+                                if (img != null) {
+                                    try { img.close(); } catch (Throwable ignored) {}
+                                }
+                            }
+                        }
+                    }, sMainHandler);
+                    sHeadlessReaders.put(id, reader);
+                    setSurface.invoke(null, id, reader.getSurface(), w, h);
+                    Log.i(TAG, "Supplied headless ImageReader Surface for QtSurface id=" + id + " (" + w + "x" + h + ")");
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "supplyHeadlessSurfacesLocked failed: " + t.getMessage());
+        }
+    }
+
+    private static void cleanupHeadlessSurfaces(final boolean force) {
+        sMainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                synchronized (sHeadlessReaders) {
+                    if (sHeadlessReaders.isEmpty()) return;
+                    if (force) {
+                        int n = sHeadlessReaders.size();
+                        for (ImageReader r : sHeadlessReaders.values()) {
+                            try { r.close(); } catch (Throwable ignored) {}
+                        }
+                        sHeadlessReaders.clear();
+                        Log.i(TAG, "Force-released " + n + " headless ImageReader surface(s)");
+                        return;
+                    }
+
+                    Map<?, ?> surfaces = null;
+                    try {
+                        Class<?> qtNativeCls = Class.forName("org.qtproject.qt5.android.QtNative");
+                        Object delegate = qtNativeCls.getMethod("activityDelegate").invoke(null);
+                        if (delegate != null) {
+                            Field sf = delegate.getClass().getDeclaredField("m_surfaces");
+                            sf.setAccessible(true);
+                            surfaces = (Map<?, ?>) sf.get(delegate);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+
+                    List<Integer> toRemove = new ArrayList<Integer>();
+                    for (Integer id : sHeadlessReaders.keySet()) {
+                        Object svObj = (surfaces != null) ? surfaces.get(id) : null;
+                        if (!(svObj instanceof SurfaceView)) {
+                            toRemove.add(id);
+                            continue;
+                        }
+                        SurfaceHolder holder = ((SurfaceView) svObj).getHolder();
+                        Surface realSurf = (holder != null) ? holder.getSurface() : null;
+                        if (realSurf != null && realSurf.isValid()) {
+                            toRemove.add(id);
+                        }
+                    }
+
+                    for (Integer id : toRemove) {
+                        ImageReader r = sHeadlessReaders.remove(id);
+                        if (r != null) {
+                            try { r.close(); } catch (Throwable ignored) {}
+                        }
+                    }
+                    if (!toRemove.isEmpty()) {
+                        Log.i(TAG, "Released " + toRemove.size() + " headless ImageReader surface(s) after unlock handoff");
+                    }
+                }
+            }
+        });
+    }
+
+    public static boolean ensureQtStarted() {
+        try {
+            final Class<?> qtNativeCls = Class.forName("org.qtproject.qt5.android.QtNative");
+            Method actMethod = qtNativeCls.getMethod("activity");
+            final Activity act = (Activity) actMethod.invoke(null);
+            if (act == null) return false;
+
+            act.runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (act.getWindow() == null) return;
+                        View decor = act.getWindow().getDecorView();
+                        View qtLayout = findQtLayout(decor);
+                        if (qtLayout == null) return;
+
+                        Field f = qtLayout.getClass().getDeclaredField("m_startApplicationRunnable");
+                        f.setAccessible(true);
+                        Runnable startRunnable = (Runnable) f.get(qtLayout);
+                        if (startRunnable != null) {
+                            DisplayMetrics dm = act.getResources().getDisplayMetrics();
+                            try {
+                                Method handleSize = qtLayout.getClass().getDeclaredMethod(
+                                    "handleSizeChanged", int.class, int.class, int.class, int.class
+                                );
+                                handleSize.setAccessible(true);
+                                handleSize.invoke(qtLayout, dm.widthPixels, dm.heightPixels, 0, 0);
+                            } catch (Throwable inner) {
+                                Log.w(TAG, "handleSizeChanged invoke note: " + inner.getMessage());
+                            }
+                            f.set(qtLayout, null);
+                            startRunnable.run();
+                            Log.i(TAG, "Kickstarted QtNative.startApplication() while screen locked/off");
+                        }
+                        supplyHeadlessSurfacesLocked(act, qtNativeCls);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "ensureQtStarted UI runnable failed: " + t.getMessage());
+                    }
+                }
+            });
+            return true;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     public static void ensureStarted(Context ctx, int port) {
         if (ctx == null) return;
+        if (sRunning) {
+            acquirePersistentWakeLock(ctx);
+            return;
+        }
         try {
             Context appCtx = ctx.getApplicationContext();
             if (appCtx == null) appCtx = ctx;
@@ -91,6 +397,52 @@ public class McpForegroundService extends Service {
     }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        try {
+            mUnlockReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null) return;
+                    String act = intent.getAction();
+                    if (Intent.ACTION_USER_PRESENT.equals(act)) {
+                        sLastUnlockMs = SystemClock.elapsedRealtime();
+                        Log.i(TAG, "Device unlocked (ACTION_USER_PRESENT)");
+                        mMainHandler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() { cleanupHeadlessSurfaces(false); }
+                        }, 2500L);
+                        mMainHandler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() { cleanupHeadlessSurfaces(false); }
+                        }, 5000L);
+                    } else if (Intent.ACTION_SCREEN_ON.equals(act) && !isDeviceLocked(context)) {
+                        sLastUnlockMs = SystemClock.elapsedRealtime();
+                        mMainHandler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() { cleanupHeadlessSurfaces(false); }
+                        }, 2500L);
+                        mMainHandler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() { cleanupHeadlessSurfaces(false); }
+                        }, 5000L);
+                    }
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_USER_PRESENT);
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(mUnlockReceiver, filter, 4 /* Context.RECEIVER_NOT_EXPORTED */);
+            } else {
+                registerReceiver(mUnlockReceiver, filter);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "registerReceiver(unlock) failed: " + t.getMessage());
+        }
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             sRunning = false;
@@ -115,7 +467,7 @@ public class McpForegroundService extends Service {
                     "Krita MCP Bridge",
                     NotificationManager.IMPORTANCE_LOW
                 );
-                ch.setDescription("Keeps Krita MCP TCP bridge active in the background");
+                ch.setDescription("Keeps Krita MCP TCP bridge active in the background & lockscreen");
                 ch.setShowBadge(false);
                 nm.createNotificationChannel(ch);
             }
@@ -155,7 +507,26 @@ public class McpForegroundService extends Service {
         }
 
         sRunning = true;
-        touchWakeLock(this, 600000L);
+        acquirePersistentWakeLock(this);
+        mMainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                ensureQtStarted();
+            }
+        }, 1000L);
+        mMainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                ensureQtStarted();
+            }
+        }, 2500L);
+        mMainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                ensureQtStarted();
+            }
+        }, 4500L);
+
         Log.i(TAG, "McpForegroundService started in foreground (specialUse, port=" + port + ")");
         return START_NOT_STICKY;
     }
@@ -177,6 +548,14 @@ public class McpForegroundService extends Service {
     public void onDestroy() {
         sRunning = false;
         releaseWakeLock();
+        cleanupHeadlessSurfaces(true);
+        if (mUnlockReceiver != null) {
+            try {
+                unregisterReceiver(mUnlockReceiver);
+            } catch (Throwable ignored) {
+            }
+            mUnlockReceiver = null;
+        }
         super.onDestroy();
     }
 

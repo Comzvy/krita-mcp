@@ -1456,6 +1456,120 @@ done_wl:
     if (attached) vm->DetachCurrentThread();
 }
 
+static bool call_fgs_bool(const char *method_name, bool pass_ctx, bool fallback) {
+    JavaVM *vm = QtAndroidPrivate::javaVM();
+    jobject ctx = QtAndroidPrivate::activity();
+    if (!ctx) ctx = QtAndroidPrivate::context();
+    if (!vm || (!ctx && pass_ctx)) return fallback;
+    if (!ctx) return fallback;
+
+    JNIEnv *env = nullptr;
+    bool attached = false;
+    jint get_rc = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+    if (get_rc == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return fallback;
+        attached = true;
+    } else if (get_rc != JNI_OK || !env) {
+        return fallback;
+    }
+
+    bool res_val = fallback;
+    jclass ctxCls = env->GetObjectClass(ctx);
+    jobject loader = nullptr;
+    jclass loaderCls = nullptr;
+    jstring clsName = nullptr;
+    jclass fgsCls = nullptr;
+    if (ctxCls) {
+        jmethodID getCl = env->GetMethodID(ctxCls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+        if (getCl) loader = env->CallObjectMethod(ctx, getCl);
+    }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); goto done_b; }
+    if (loader) {
+        loaderCls = env->GetObjectClass(loader);
+        jmethodID loadCls = loaderCls ? env->GetMethodID(loaderCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+        clsName = env->NewStringUTF("org.krita.android.McpForegroundService");
+        if (loadCls && clsName) fgsCls = static_cast<jclass>(env->CallObjectMethod(loader, loadCls, clsName));
+    }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); goto done_b; }
+    if (fgsCls) {
+        const char *sig = pass_ctx ? "(Landroid/content/Context;)Z" : "()Z";
+        jmethodID m = env->GetStaticMethodID(fgsCls, method_name, sig);
+        if (m) {
+            jboolean jb = pass_ctx ? env->CallStaticBooleanMethod(fgsCls, m, ctx) : env->CallStaticBooleanMethod(fgsCls, m);
+            if (!env->ExceptionCheck()) res_val = (jb == JNI_TRUE);
+            else env->ExceptionClear();
+        }
+    }
+done_b:
+    if (fgsCls) env->DeleteLocalRef(fgsCls);
+    if (clsName) env->DeleteLocalRef(clsName);
+    if (loaderCls) env->DeleteLocalRef(loaderCls);
+    if (loader) env->DeleteLocalRef(loader);
+    if (ctxCls) env->DeleteLocalRef(ctxCls);
+    if (attached) vm->DetachCurrentThread();
+    return res_val;
+}
+
+static int64_t call_fgs_long(const char *method_name) {
+    JavaVM *vm = QtAndroidPrivate::javaVM();
+    jobject ctx = QtAndroidPrivate::activity();
+    if (!ctx) ctx = QtAndroidPrivate::context();
+    if (!vm || !ctx) return 0;
+
+    JNIEnv *env = nullptr;
+    bool attached = false;
+    jint get_rc = vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6);
+    if (get_rc == JNI_EDETACHED) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return 0;
+        attached = true;
+    } else if (get_rc != JNI_OK || !env) {
+        return 0;
+    }
+
+    int64_t res_val = 0;
+    jclass ctxCls = env->GetObjectClass(ctx);
+    jobject loader = nullptr;
+    jclass loaderCls = nullptr;
+    jstring clsName = nullptr;
+    jclass fgsCls = nullptr;
+    if (ctxCls) {
+        jmethodID getCl = env->GetMethodID(ctxCls, "getClassLoader", "()Ljava/lang/ClassLoader;");
+        if (getCl) loader = env->CallObjectMethod(ctx, getCl);
+    }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); goto done_l; }
+    if (loader) {
+        loaderCls = env->GetObjectClass(loader);
+        jmethodID loadCls = loaderCls ? env->GetMethodID(loaderCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : nullptr;
+        clsName = env->NewStringUTF("org.krita.android.McpForegroundService");
+        if (loadCls && clsName) fgsCls = static_cast<jclass>(env->CallObjectMethod(loader, loadCls, clsName));
+    }
+    if (env->ExceptionCheck()) { env->ExceptionClear(); goto done_l; }
+    if (fgsCls) {
+        jmethodID m = env->GetStaticMethodID(fgsCls, method_name, "()J");
+        if (m) {
+            jlong jl = env->CallStaticLongMethod(fgsCls, m);
+            if (!env->ExceptionCheck()) res_val = static_cast<int64_t>(jl);
+            else env->ExceptionClear();
+        }
+    }
+done_l:
+    if (fgsCls) env->DeleteLocalRef(fgsCls);
+    if (clsName) env->DeleteLocalRef(clsName);
+    if (loaderCls) env->DeleteLocalRef(loaderCls);
+    if (loader) env->DeleteLocalRef(loader);
+    if (ctxCls) env->DeleteLocalRef(ctxCls);
+    if (attached) vm->DetachCurrentThread();
+    return res_val;
+}
+
+static bool is_android_wakelock_held() { return call_fgs_bool("isWakeLockHeld", false, false); }
+static bool is_android_screen_interactive() { return call_fgs_bool("isScreenInteractive", true, true); }
+static bool is_android_device_locked() { return call_fgs_bool("isDeviceLocked", true, false); }
+static bool is_android_screen_ready_for_view() { return call_fgs_bool("isScreenReadyForView", true, true); }
+static bool is_android_battery_opt_ignored() { return call_fgs_bool("isBatteryOptimizationIgnored", true, true); }
+static bool kickstart_qt_if_locked() { return call_fgs_bool("ensureQtStarted", false, false); }
+static bool request_android_battery_exemption() { return call_fgs_bool("requestIgnoreBatteryOptimizations", true, false); }
+
 static QPainter::CompositionMode composition_mode_from_name(const std::string &m) {
     if (m == "clear") return QPainter::CompositionMode_Clear;
     if (m == "source") return QPainter::CompositionMode_Source;
@@ -1703,6 +1817,7 @@ struct ActiveDocGuard {
 class KritaPhoneMcpBridge : public QObject {
     int timer_id_ = 0;
     int attach_timer_id_ = 0;
+    int64_t last_seen_unlock_ms_ = 0;
     bool ui_initialized_ = false;
     bool last_portrait_ = true;
     bool dispatching_ = false;
@@ -1713,6 +1828,10 @@ class KritaPhoneMcpBridge : public QObject {
     bool bg_doc_needs_view_ = false;
     std::vector<Document *> pending_view_docs_;
     std::deque<std::shared_ptr<McpRequest>> deferred_queue_;
+
+    bool can_attach_view_now() const {
+        return QGuiApplication::applicationState() == Qt::ApplicationActive && is_android_screen_ready_for_view();
+    }
 
     void prune_dead_docs() {
         KisPart *kp = (KisPart::exists() && KisPart::instance()) ? KisPart::instance() : nullptr;
@@ -1800,7 +1919,7 @@ class KritaPhoneMcpBridge : public QObject {
     }
 
     void attach_one_pending_view() {
-        if (QGuiApplication::applicationState() != Qt::ApplicationActive) return;
+        if (!can_attach_view_now()) return;
         if (dispatching_ || g_in_flight_requests.load() > 0 || !deferred_queue_.empty()) return;
         prune_dead_docs();
         if (pending_view_docs_.empty()) return;
@@ -2015,6 +2134,10 @@ class KritaPhoneMcpBridge : public QObject {
                 result["phone_scale"] = json::Value(g_phone_scale);
                 result["mcp_port"] = json::Value(9876);
                 result["foreground_service_active"] = json::Value(fgs_live);
+                result["wake_lock_held"] = json::Value(is_android_wakelock_held());
+                result["battery_optimization_ignored"] = json::Value(is_android_battery_opt_ignored());
+                result["screen_interactive"] = json::Value(is_android_screen_interactive());
+                result["device_locked"] = json::Value(is_android_device_locked());
                 Qt::ApplicationState app_st = QGuiApplication::applicationState();
                 const char *st_name = (app_st == Qt::ApplicationActive) ? "active"
                     : (app_st == Qt::ApplicationInactive) ? "inactive"
@@ -2112,7 +2235,7 @@ class KritaPhoneMcpBridge : public QObject {
                 result["name"] = json::Value(doc->name().toStd());
                 result["width"] = json::Value(doc->width());
                 result["height"] = json::Value(doc->height());
-                bool in_fg = (QGuiApplication::applicationState() == Qt::ApplicationActive);
+                bool in_fg = can_attach_view_now();
                 if (in_fg && k->activeWindow()) {
                     k->activeWindow()->addView(doc);
                     k->setActiveDocument(doc);
@@ -2127,6 +2250,7 @@ class KritaPhoneMcpBridge : public QObject {
                     pending_view_docs_.push_back(doc);
                     result["deferred_view"] = json::Value(true);
                     maybe_refresh(doc);
+                    if (attach_timer_id_ == 0) attach_timer_id_ = startTimer(1000);
                 }
             } else if (cmd == "open_document") {
                 std::string path = params.get("file_path").as_string();
@@ -2136,7 +2260,7 @@ class KritaPhoneMcpBridge : public QObject {
                 result["name"] = json::Value(doc->name().toStd());
                 result["width"] = json::Value(doc->width());
                 result["height"] = json::Value(doc->height());
-                bool in_fg = (QGuiApplication::applicationState() == Qt::ApplicationActive);
+                bool in_fg = can_attach_view_now();
                 if (in_fg && k->activeWindow()) {
                     k->activeWindow()->addView(doc);
                     k->setActiveDocument(doc);
@@ -2149,6 +2273,7 @@ class KritaPhoneMcpBridge : public QObject {
                     bg_doc_needs_view_ = true;
                     pending_view_docs_.push_back(doc);
                     result["deferred_view"] = json::Value(true);
+                    if (attach_timer_id_ == 0) attach_timer_id_ = startTimer(1000);
                 }
             } else if (cmd == "close_document") {
                 bool force = params.get("force").as_bool(true);
@@ -2649,6 +2774,9 @@ class KritaPhoneMcpBridge : public QObject {
                 if (params.has("foreground_service")) {
                     set_android_foreground_service(params.get("foreground_service").as_bool(true), 9876);
                 }
+                if (params.get("request_battery_exemption").as_bool(false)) {
+                    result["battery_exemption_requested"] = json::Value(request_android_battery_exemption());
+                }
                 if (params.has("message")) show_toast(params.get("message").as_string());
                 if (params.get("apply_phone_layout").as_bool(false) && main_win_) apply_smartphone_layout(main_win_);
                 if (params.has("phone_scale")) {
@@ -2689,7 +2817,7 @@ class KritaPhoneMcpBridge : public QObject {
                 int quality = params.get("quality").as_int(is_jpg ? 85 : -1);
 
                 QImage img;
-                if (target == "window" && main_win_ && QGuiApplication::applicationState() == Qt::ApplicationActive) {
+                if (target == "window" && main_win_ && can_attach_view_now()) {
                     QPixmap pm = main_win_->grab();
                     img = pm.toImage();
                 } else {
@@ -2849,9 +2977,13 @@ public:
                         ? "QToolButton { background: #1f4d36; color: #d1fae5; border: 1px solid #34d399; border-radius: 5px; padding: 5px 9px; min-height: 26px; font-size: 11px; }"
                         : "QToolButton { background: #6e3b12; color: #fef3c7; border: 1px solid #f59e0b; border-radius: 5px; padding: 5px 9px; min-height: 26px; font-size: 11px; }"
                 ));
-                char msg[128];
-                snprintf(msg, sizeof(msg), "Krita MCP 127.0.0.1:9876 | Scale %.2fx | FGS %s | Reqs %llu",
-                         g_phone_scale, fgs_live ? "ON" : "OFF",
+                bool wl_held = is_android_wakelock_held();
+                bool batt_ok = is_android_battery_opt_ignored();
+                char msg[160];
+                snprintf(msg, sizeof(msg), "Krita MCP 127.0.0.1:9876 | FGS %s | WL %s | Doze %s | Reqs %llu",
+                         fgs_live ? "ON" : "OFF",
+                         wl_held ? "ON" : "OFF",
+                         batt_ok ? "OK" : "OPT",
                          static_cast<unsigned long long>(g_total_requests.load()));
                 show_toast(msg);
                 return true;
@@ -2866,7 +2998,7 @@ public:
                     schedule_idle_maintenance(350);
                 }
             } else {
-                if (attach_timer_id_ != 0 && !pending_layout_update_) {
+                if (attach_timer_id_ != 0 && !pending_layout_update_ && pending_view_docs_.empty()) {
                     killTimer(attach_timer_id_);
                     attach_timer_id_ = 0;
                 }
@@ -2902,13 +3034,21 @@ public:
                     apply_smartphone_layout(main_win_);
                 }
             }
-            if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
-                attach_one_pending_view();
-                if (pending_view_docs_.empty() && !pending_layout_update_) {
-                    killTimer(attach_timer_id_);
-                    attach_timer_id_ = 0;
+            if (!pending_view_docs_.empty()) {
+                if (can_attach_view_now()) {
+                    int64_t cur_unlock = call_fgs_long("getLastUnlockMs");
+                    if (cur_unlock != 0 && cur_unlock != last_seen_unlock_ms_) {
+                        last_seen_unlock_ms_ = cur_unlock;
+                        schedule_idle_maintenance(350);
+                        return;
+                    }
+                    attach_one_pending_view();
+                } else {
+                    schedule_idle_maintenance(1000);
+                    return;
                 }
-            } else if (!pending_layout_update_) {
+            }
+            if (pending_view_docs_.empty() && !pending_layout_update_) {
                 killTimer(attach_timer_id_);
                 attach_timer_id_ = 0;
             }
@@ -2936,8 +3076,10 @@ public:
         if (!deferred_queue_.empty()) {
             QCoreApplication::postEvent(this, new QEvent(kDrainQueueEventType));
         }
-        if ((!pending_view_docs_.empty() && QGuiApplication::applicationState() == Qt::ApplicationActive) || pending_layout_update_) {
-            if (attach_timer_id_ == 0) attach_timer_id_ = startTimer(250);
+        if (!pending_view_docs_.empty() || pending_layout_update_) {
+            if (attach_timer_id_ == 0) {
+                attach_timer_id_ = startTimer(can_attach_view_now() ? 350 : 1000);
+            }
         }
     }
 
@@ -2968,6 +3110,7 @@ static std::atomic<KritaPhoneMcpBridge *> g_bridge{nullptr};
 static KisMainWindow *g_last_main_win = nullptr;
 
 static void *ui_init_thread(void *) {
+    int wait_ticks = 0;
     while (true) {
         if (KisPart::exists() && KisPart::instance()) {
             KisMainWindow *mw = KisPart::instance()->currentMainwindow();
@@ -2987,6 +3130,10 @@ static void *ui_init_thread(void *) {
                 usleep(3000000);
                 continue;
             }
+        }
+        ++wait_ticks;
+        if (wait_ticks >= 3 && (wait_ticks % 2) == 0) {
+            kickstart_qt_if_locked();
         }
         usleep(200000);
     }
@@ -3042,6 +3189,8 @@ static void *handle_client_thread(void *arg) {
             }
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
+
+            touch_android_wakelock(600000);
 
             json::Value probe;
             std::string cmd_name;

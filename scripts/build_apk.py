@@ -11,6 +11,7 @@ from pathlib import Path
 SRC_APK = Path("/storage/emulated/0/Download/1DMP/Programs/krita-arm64-v8a-5.3.1.1-release-signed.apk")
 SCRATCH = Path("/data/user/0/com.agy/files/.gemini/antigravity-app/brain/a689c993-0da0-4f37-9c2e-1ebee9aad201/scratch/krita_inspect")
 PATCHED_MANIFEST = SCRATCH / "AndroidManifest.patched.xml"
+PATCHED_DEX = SCRATCH / "classes.patched.dex"
 PATCHED_SO = SCRATCH / "libdummytrivialinterface_arm64-v8a.so"
 CLASSES2_DEX = SCRATCH / "classes2.dex"
 
@@ -22,11 +23,12 @@ KEYSTORE = Path("/data/user/0/com.agy/files/.config/.android/debug.keystore")
 
 
 def main() -> None:
-    for p in (SRC_APK, PATCHED_MANIFEST, PATCHED_SO, CLASSES2_DEX, KEYSTORE):
+    for p in (SRC_APK, PATCHED_MANIFEST, PATCHED_DEX, PATCHED_SO, CLASSES2_DEX, KEYSTORE):
         if not p.exists():
             raise FileNotFoundError(f"Missing required file: {p}")
 
     manifest_bytes = PATCHED_MANIFEST.read_bytes()
+    dex_bytes = PATCHED_DEX.read_bytes()
     so_bytes = PATCHED_SO.read_bytes()
 
     classes_compress_type = zipfile.ZIP_DEFLATED
@@ -51,6 +53,8 @@ def main() -> None:
 
             if name == "AndroidManifest.xml":
                 zout.writestr(new_info, manifest_bytes, compress_type=info.compress_type)
+            elif name == "classes.dex":
+                zout.writestr(new_info, dex_bytes, compress_type=info.compress_type)
             elif name == "lib/arm64-v8a/libdummytrivialinterface_arm64-v8a.so":
                 zout.writestr(new_info, so_bytes, compress_type=info.compress_type)
             else:

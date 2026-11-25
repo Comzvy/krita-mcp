@@ -116,15 +116,47 @@ def _tcp_exchange(payload: Dict[str, Any], timeout: float = 45.0) -> Dict[str, A
     return _CLIENT.exchange(payload, timeout=timeout, retry_on_eof=(cmd in QUICK_COMMANDS))
 
 
+_POWER_EXEMPT_DONE = False
+
+
+def _ensure_krita_power_exemptions(rish_bin: Optional[str]) -> None:
+    global _POWER_EXEMPT_DONE
+    if _POWER_EXEMPT_DONE or not rish_bin:
+        return
+    _POWER_EXEMPT_DONE = True
+    try:
+        subprocess.run(
+            [
+                rish_bin,
+                "-c",
+                (
+                    "dumpsys deviceidle whitelist +org.krita >/dev/null 2>&1 || true; "
+                    "cmd appops set org.krita RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true; "
+                    "cmd appops set org.krita RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true; "
+                    "cmd appops set org.krita WAKE_LOCK allow >/dev/null 2>&1 || true; "
+                    "am set-standby-bucket org.krita active >/dev/null 2>&1 || true"
+                ),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+        )
+    except Exception:
+        pass
+
+
 def _ensure_krita_running() -> None:
+    rish_bin = shutil.which("rish")
     # 1. Fast non-blocking ping (<1ms on Krita TCP thread)
     try:
         resp = _tcp_exchange({"command": "ping"}, timeout=1.5)
         if resp.get("status") == "success" and resp.get("result", {}).get("ui_ready"):
+            _ensure_krita_power_exemptions(rish_bin)
             return
         # TCP reachable but UI still starting -> wait without redundant am start
         if resp.get("status") == "success":
-            deadline = time.time() + 35.0
+            _ensure_krita_power_exemptions(rish_bin)
+            deadline = time.time() + 45.0
             while time.time() < deadline:
                 time.sleep(0.4)
                 try:
@@ -145,30 +177,74 @@ def _ensure_krita_running() -> None:
             "Please open Krita on your device."
         )
 
-    rish_bin = shutil.which("rish")
     if rish_bin:
+        _ensure_krita_power_exemptions(rish_bin)
+        existing_pid = ""
+        try:
+            pid_res = subprocess.run(
+                [rish_bin, "-c", "pidof org.krita"],
+                capture_output=True, text=True, timeout=4,
+            )
+            existing_pid = pid_res.stdout.strip()
+        except Exception:
+            pass
         try:
             subprocess.run(
-                [rish_bin, "-c", "am start -n org.krita/org.krita.android.MainActivity"],
+                [
+                    rish_bin,
+                    "-c",
+                    "am start-foreground-service -n org.krita/org.krita.android.McpForegroundService -a org.krita.android.action.START_MCP_FGS --ei port 9876",
+                ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=6,
             )
+            time.sleep(0.4)
         except Exception:
             pass
+        need_activity = not bool(existing_pid)
+        if existing_pid:
+            boot_wait = time.time() + 6.0
+            while time.time() < boot_wait:
+                try:
+                    r_boot = _tcp_exchange({"command": "ping"}, timeout=1.5)
+                    if r_boot.get("status") == "success":
+                        need_activity = False
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.4)
+            else:
+                need_activity = True
+        if need_activity:
+            try:
+                subprocess.run(
+                    [
+                        rish_bin,
+                        "-c",
+                        "am start --activity-single-top --activity-clear-top -n org.krita/org.krita.android.MainActivity",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=6,
+                )
+            except Exception:
+                pass
     else:
         raise RuntimeError(
             f"Krita is not running (connection refused on {KRITA_HOST}:{KRITA_PORT}) and 'rish' is unavailable. "
             "Please open Krita manually once on your device."
         )
 
-    deadline = time.time() + 35.0
+    deadline = time.time() + 45.0
     last_err: Optional[Exception] = None
     while time.time() < deadline:
         try:
             resp = _tcp_exchange({"command": "ping"}, timeout=2.0)
             if resp.get("status") == "success" and resp.get("result", {}).get("ui_ready"):
                 return
+            if resp.get("status") == "success":
+                last_err = RuntimeError(f"TCP connected, waiting for ui_ready=true (ping={resp.get('result')})")
         except Exception as e:
             last_err = e
         time.sleep(0.5)
@@ -559,6 +635,10 @@ TOOLS: List[Dict[str, Any]] = [
                 "foreground_service": {
                     "type": "boolean",
                     "description": "Start (true) or stop (false) Krita's persistent MCP Foreground Service.",
+                },
+                "request_battery_exemption": {
+                    "type": "boolean",
+                    "description": "Prompt Android to ignore battery optimizations (Doze) for Krita if not already exempted.",
                 },
                 "zoom_level": {"type": "number"},
                 "reset_zoom": {"type": "boolean"},

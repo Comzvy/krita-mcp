@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One-command end-to-end builder for Krita Smartphone Mod + Krita MCP APK."""
 
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -48,14 +49,25 @@ def main() -> None:
     with zipfile.ZipFile(tz, "w") as z:
         z.write(SCRATCH / "AndroidManifest.patched.xml", "AndroidManifest.xml")
     xml_out = subprocess.check_output(["aapt", "dump", "xmltree", str(tz), "AndroidManifest.xml"], text=True)
-    for req in ("FOREGROUND_SERVICE_SPECIAL_USE", "POST_NOTIFICATIONS", "WAKE_LOCK", "McpForegroundService"):
+    for req in (
+        "FOREGROUND_SERVICE_SPECIAL_USE",
+        "POST_NOTIFICATIONS",
+        "WAKE_LOCK",
+        "REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+        "android.permission.DUMP",
+        "McpForegroundService",
+    ):
         if req not in xml_out:
             raise RuntimeError(f"Manifest check failed: missing {req}")
     print("Manifest XMLTree check OK")
 
+    # 1b. Patch classes.dex to prevent BackgroundServiceStartNotAllowedException behind lockscreen
+    run(["python3", str(ROOT / "scripts/patch_dex.py")], "Patching classes.dex")
+
     # 2. Compile McpForegroundService.java -> classes2.dex
     fgs_classes = SCRATCH / "fgs_classes"
     fgs_dex = SCRATCH / "fgs_dex"
+    shutil.rmtree(fgs_classes, ignore_errors=True)
     fgs_classes.mkdir(parents=True, exist_ok=True)
     fgs_dex.mkdir(parents=True, exist_ok=True)
     run(
@@ -65,10 +77,12 @@ def main() -> None:
         ],
         "Compiling McpForegroundService.java",
     )
+    class_files = sorted(str(p) for p in fgs_classes.rglob("*.class"))
+    print(f"Dexing {len(class_files)} class file(s): {[Path(p).name for p in class_files]}")
     run(
         [
             "d8", "--min-api", "24", "--lib", str(ANDROID_JAR), "--output", str(fgs_dex),
-            str(fgs_classes / "org/krita/android/McpForegroundService.class"),
+            *class_files,
         ],
         "Dexing classes2.dex",
     )
